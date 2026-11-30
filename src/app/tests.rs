@@ -24297,6 +24297,212 @@ fn md_task_toggle_never_writes_into_front_matter_closed_past_the_cap() {
     assert_eq!(checked, 2 * 2 * 2 * 3);
 }
 
+/// Bodies whose box stands on a line a pre-pass invented (the tail of a `<br>`, the footnote
+/// section): (name, body, that line as the renderer gets it). The truncation notice is not one of
+/// them: it is part of the text the pre-passes are given, and the whole-file check never adds it.
+const TASK_INVENTED_LINES: &[(&str, &str, &str)] = &[
+    ("br", "Body<br>  - [ ] generated\n", "  - [ ] generated"),
+    (
+        "br slash",
+        "Body<br/>  - [ ] generated\n",
+        "  - [ ] generated",
+    ),
+    (
+        "br spaced",
+        "Body<br />- [ ] generated\n",
+        "- [ ] generated",
+    ),
+    (
+        "second br",
+        "a<br>b<br>  - [ ] generated\n",
+        "  - [ ] generated",
+    ),
+    (
+        "br in a quote",
+        "> a<br>- [ ] generated\n",
+        "> - [ ] generated",
+    ),
+    (
+        "br in an alert",
+        "> [!NOTE]\n> a<br>- [ ] generated\n",
+        "> - [ ] generated",
+    ),
+    (
+        "br in details",
+        "<details open>\n<summary>s</summary>\n\na<br>- [ ] generated\n\n</details>\n",
+        "- [ ] generated",
+    ),
+    (
+        "br in a list item",
+        "- a<br>  - [ ] generated\n",
+        "  - [ ] generated",
+    ),
+    (
+        "footnote section",
+        "a[^1]\n\n[^1]: - [ ] generated\n",
+        "1. - [ ] generated",
+    ),
+    (
+        "footnote continuation",
+        "a[^1]\n\n[^1]: n\n    - [ ] generated\n",
+        "   - [ ] generated",
+    ),
+    (
+        "br in a footnote",
+        "a[^1]\n\n[^1]: n<br>   - [ ] generated\n",
+        "   - [ ] generated",
+    ),
+];
+
+/// A box on an invented line has no place in the file, so it must never stand for a box the capped
+/// preview shows where nothing may be written: front matter, or a metadata block inside the
+/// document. The unwritable line is spelled exactly like the invented one, so only the missing
+/// origin tells them apart. Every shape meets both places; two shapes also meet both caps, both
+/// closing lines, CRLF and `md_frontmatter` off.
+#[test]
+fn md_task_toggle_never_takes_an_invented_line_for_one_that_cannot_be_written() {
+    let (_dir, root) = task_tmp("konoma_task_invented");
+    let f = root.join("doc.md");
+    // Toggles the first box of `src` and returns whether the file kept every byte.
+    let refused = |src: &str, front_matter: bool| {
+        let mut cfg = task_states_config();
+        cfg.ui.md_frontmatter = front_matter;
+        std::fs::write(&f, src).unwrap();
+        let mut app = open_reparse_doc(&root, cfg);
+        let items = task_items(&app);
+        assert!(!items.is_empty(), "premise: a box is on screen");
+        app.tab.focused_item = Some(items[0]);
+        app.flash = None;
+        app.md_toggle_focused_task();
+        let kept = std::fs::read_to_string(&f).unwrap() == src;
+        if kept {
+            assert_eq!(
+                app.flash.as_deref(),
+                Some(crate::i18n::tr(app.lang, crate::i18n::Msg::TaskFileChanged))
+            );
+        }
+        kept
+    };
+    // Premise: each invented line does draw a box, and that box is not writable by itself.
+    for &(name, body, _) in TASK_INVENTED_LINES {
+        std::fs::write(&f, body).unwrap();
+        let app = open_reparse_doc(&root, task_states_config());
+        assert_eq!(task_items(&app).len(), 1, "premise: {name}");
+        assert!(refused(body, true), "{name} alone");
+    }
+
+    // The reported document.
+    let reported = format!(
+        "---\nitems:\n  - [ ]\nnotes: |\n{}---\n\nBody<br>  - [ ] generated\n",
+        "  padding\n".repeat(5000)
+    );
+    assert!(refused(&reported, true), "the reported document");
+
+    let mut checked = 0usize;
+    let mut failures = Vec::new();
+    for &(name, body, line) in TASK_INVENTED_LINES {
+        let every_axis = matches!(name, "br" | "footnote section");
+        for (place, head) in [("front matter", "---\n"), ("metadata", "text\n\n---\n")] {
+            for past_bytes in [false, true] {
+                for close in ["---", "..."] {
+                    for crlf in [false, true] {
+                        for front_matter in [true, false] {
+                            let base = !past_bytes && close == "---" && !crlf && front_matter;
+                            if !base && !every_axis {
+                                continue;
+                            }
+                            let filler = task_cap_filler("  ", past_bytes);
+                            let mut src = format!(
+                                "{head}items:\n{line}\nnotes: |\n{filler}{close}\n\n{body}"
+                            );
+                            if crlf {
+                                src = src.replace('\n', "\r\n");
+                            }
+                            if !refused(&src, front_matter) {
+                                failures.push(format!(
+                                    "{name} in {place} {close} bytes={past_bytes} crlf={crlf} fm={front_matter}"
+                                ));
+                            }
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} written:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    assert_eq!(TASK_INVENTED_LINES.len(), 11);
+    assert_eq!(checked, 9 * 2 + 2 * 2 * 2 * 2 * 2 * 2);
+}
+
+/// The other half: a real box on a line that also feeds an invented one (`<br>`, a footnote
+/// reference) changes by exactly its state character, below front matter and past the cap too.
+#[test]
+fn md_task_toggle_writes_the_real_box_beside_invented_lines() {
+    let (_dir, root) = task_tmp("konoma_task_invented_real");
+    let long_lines = "line\n".repeat(6000);
+    let long_bytes = "a".repeat(konoma_widgets::text::MAX_BYTES);
+    let mut checked = 0usize;
+    for body in [
+        "- [{ }] a<br>b\n",
+        "- [{ }] a<br>  - [ ] generated\n",
+        "- [{ }] a[^1]\n\n[^1]: - [ ] generated\n",
+        "- [{ }] a[^1]<br>b\n\n[^1]: n<br>m\n",
+        "> - [{ }] a<br>b\n",
+    ] {
+        for head in ["", "---\nk: v\n---\n", "---\nk: v\n...\n"] {
+            let long = body.contains("generated");
+            for tail in ["", long_lines.as_str(), long_bytes.as_str()] {
+                if !long && !tail.is_empty() {
+                    continue;
+                }
+                let lf = format!("{head}{body}\n{tail}\n");
+                for template in [lf.clone(), lf.replace('\n', "\r\n")] {
+                    let (src, boxes) = parse_task_template(&template);
+                    let (after, _) = toggle_nth_task(&root, &src, 0);
+                    let mut expected = src.clone();
+                    expected.replace_range(boxes[0]..boxes[0] + 1, "x");
+                    assert!(after == expected, "{body:?} {head:?} {}", tail.len());
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(checked, (2 * 3 + 3) * 3 * 2);
+}
+
+/// The whole-file check holds its boxes to the same rule as the screen's: the line must read in the
+/// file, up to the state character, as the renderer got it.
+#[test]
+fn md_task_toggle_check_of_the_whole_file_compares_the_bytes_on_disk() {
+    let (_dir, root) = task_tmp("konoma_task_whole_bytes");
+    let f = root.join("doc.md");
+    // The empty tag pair is rewritten away, so the renderer gets `- [ ] a` for this line.
+    let src = "<sup></sup>- [ ] a\n";
+    std::fs::write(&f, src).unwrap();
+    let app = open_reparse_doc(&root, task_states_config());
+    assert_eq!(task_items(&app).len(), 1, "premise: a box is drawn");
+    // Byte 3 of the line on disk is not in a checkbox; neither is it the same as the drawn text.
+    assert!(!app.whole_file_has_task(&f, src, 99, (0, 3, ' ')));
+
+    // Even with a checkbox at that byte on disk, different bytes before it refuse.
+    let drawn = super::md_tasks::DrawnText {
+        pre_src: "- [ ] a",
+        pre_origin: &[Some(0)],
+        body_line_offset: 0,
+    };
+    assert_eq!(
+        drawn.write_target(3, &["- [ ] a"], &[' ', 'x']),
+        Some((0, 3, ' '))
+    );
+    assert_eq!(drawn.write_target(3, &["* [ ] a"], &[' ', 'x']), None);
+}
+
 /// Filler of `lines` short lines, or of one line past the byte cap, behind `prefix`.
 fn task_cap_filler(prefix: &str, past_bytes: bool) -> String {
     if past_bytes {

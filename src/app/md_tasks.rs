@@ -32,10 +32,11 @@ impl App {
     ///   3. require the line of the file that would be rewritten, **read fresh from disk right now**,
     ///      to be byte-identical up to and including the state char, which both proves the byte offset
     ///      transfers verbatim and catches an external edit since the render, and to hold a checkbox
-    ///      there (`is_checkbox_state`);
+    ///      there (`is_checkbox_state`) — steps 1 to 3 are `DrawnText::write_target`;
     ///   4. require the **whole** file, drawn the same way as the screen but without the display cap,
-    ///      to have a checkbox at exactly that line, byte and state (`whole_file_has_task`). The
-    ///      screen shows only a prefix of a long file, which can parse differently from the whole.
+    ///      to have a checkbox that the same steps lead to exactly that line, byte and state
+    ///      (`whole_file_has_task`). The screen shows only a prefix of a long file, which can parse
+    ///      differently from the whole.
     ///
     /// Anything that cannot be matched refuses (principle #3) — refusing costs the reader one
     /// keypress, writing to the wrong line costs them their file.
@@ -89,34 +90,14 @@ impl App {
             self.reload_preview();
             return;
         };
-        let matched = crate::preview::markdown::byte_to_line_offset(&cache.pre_src, byte_off)
-            .and_then(|(line, off)| {
-                let on_screen = cache.pre_src.split('\n').nth(line)?;
-                // The char this render pass recorded at `byte_off` — always `md_items[f]`'s own
-                // `state` by construction (same cache, same build), read fresh off `pre_src` rather
-                // than trusted blind, so a `Writer`/scanner bug that ever let the two drift would show
-                // up as a refusal here, not a write to the wrong byte.
-                let cur = on_screen.get(off..)?.chars().next()?;
-                let origin = cache.pre_origin.get(line).copied().flatten()?;
-                // Everything below checks the very line that would be rewritten, whole: not the
-                // capped or front-matter-stripped text the renderer saw.
-                let line_no = origin + cache.body_line_offset;
-                let on_disk_line = full_src.split('\n').nth(line_no)?;
-                // The write replaces exactly one character at `off`, so what has to hold is that the
-                // bytes up to and including it are the same in both texts — not that the whole line
-                // is. A pre-pass may legitimately rewrite the line's *tail* (`- [ ] a[^1]` is drawn as
-                // `- [ ] a¹`, `<kbd>x</kbd>` becomes a keycap), and demanding whole-line equality would
-                // refuse those perfectly ordinary checkboxes. Nothing can rewrite the part before the
-                // marker: a task line is indentation, a bullet, then the brackets, so there is no
-                // construct there to rewrite — and comparing the prefix explicitly means the write is
-                // safe even if that ever stopped being true.
-                let end = off + cur.len_utf8();
-                let (a, b) = (on_screen.get(..end)?, on_disk_line.get(..end)?);
-                // Matching prefixes only say the two texts agree there, not that a checkbox is
-                // there: a wrong position agrees with itself too.
-                (a == b && is_checkbox_state(on_disk_line, off, &states))
-                    .then_some((line_no, off, cur))
-            })
+        let disk: Vec<&str> = full_src.split('\n').collect();
+        let drawn = DrawnText {
+            pre_src: &cache.pre_src,
+            pre_origin: &cache.pre_origin,
+            body_line_offset: cache.body_line_offset,
+        };
+        let matched = drawn
+            .write_target(byte_off, &disk, &states)
             .filter(|&at| self.whole_file_has_task(&path, &full_src, cache.render_width, at));
         let Some((line_no, state_off, cur)) = matched else {
             self.flash = Some(crate::i18n::tr(self.lang, crate::i18n::Msg::TaskFileChanged).into());
@@ -165,33 +146,81 @@ impl App {
 
     /// Whether the whole of `full_src` draws a checkbox whose state character `state` is at byte
     /// `off` of file line `line_no`. The text is prepared and drawn as the screen's is (line
-    /// endings, options, `<details>` state, width), only without the display cap and its notice.
-    /// Nothing is kept: no picture is requested and the renderer's `<details>` state is put back.
+    /// endings, options, `<details>` state, width), only without the display cap and its notice,
+    /// and each of its boxes is traced to the file by the same rule as the screen's
+    /// (`DrawnText::write_target`). Nothing is kept: no picture is requested and the renderer's
+    /// `<details>` state is put back.
     pub(super) fn whole_file_has_task(
         &self,
         path: &Path,
         full_src: &str,
         width: u16,
-        (line_no, off, state): (usize, usize, char),
+        at: (usize, usize, char),
     ) -> bool {
         let text = full_src.lines().collect::<Vec<_>>().join("\n");
-        let line_offset = front_matter_lines(&text, self.doc_options().front_matter);
+        let opts = self.doc_options();
+        let body_line_offset = front_matter_lines(&text, opts.front_matter);
         let details = crate::preview::markdown::current_details_states();
         let refusals = Default::default();
         let drawn = self.with_picture_slots(path, width, &refusals, |slots| {
             self.render_as_shown(&text, width, self.decorated_code_style(), slots)
         });
         crate::preview::markdown::set_details_open(details);
+        let disk: Vec<&str> = full_src.split('\n').collect();
+        let whole = DrawnText {
+            pre_src: &drawn.pre_src,
+            pre_origin: &drawn.pre_origin,
+            body_line_offset,
+        };
         drawn.extras.tasks.iter().any(|&(c, byte)| {
-            c == state
-                && crate::preview::markdown::byte_to_line_offset(&drawn.pre_src, byte).is_some_and(
-                    |(line, at)| {
-                        at == off
-                            && drawn.pre_origin.get(line).copied().flatten()
-                                == line_no.checked_sub(line_offset)
-                    },
-                )
+            c == at.2 && whole.write_target(byte, &disk, &opts.task_states) == Some(at)
         })
+    }
+}
+
+/// What a render pass says about the text it parsed, as far as tracing a checkbox to the file goes.
+pub(super) struct DrawnText<'a> {
+    /// The text the renderer parsed.
+    pub(super) pre_src: &'a str,
+    /// Per line of `pre_src`, the body line it came from.
+    pub(super) pre_origin: &'a [Option<usize>],
+    /// Lines of front matter above that body.
+    pub(super) body_line_offset: usize,
+}
+
+impl DrawnText<'_> {
+    /// Where in the file the checkbox whose state character is at `byte` of `pre_src` would be
+    /// written: (file line, byte in that line, state). `None` when it has no such place: a line a
+    /// pre-pass invented has no origin, the line on disk differs up to the state character, or no
+    /// checkbox is there. The screen and the whole-file check both ask this, so they cannot differ.
+    pub(super) fn write_target(
+        &self,
+        byte: usize,
+        disk: &[&str],
+        states: &[char],
+    ) -> Option<(usize, usize, char)> {
+        let (line, off) = crate::preview::markdown::byte_to_line_offset(self.pre_src, byte)?;
+        let drawn_line = self.pre_src.get(byte - off..)?.split('\n').next()?;
+        // Read off `pre_src` rather than trusting the record's own copy of the char, so a record
+        // that drifted shows up as a refusal, not a write to the wrong byte.
+        let cur = drawn_line.get(off..)?.chars().next()?;
+        // An invented line stops here, so it can never stand for a line above the body.
+        let origin = self.pre_origin.get(line).copied().flatten()?;
+        // Everything below checks the very line that would be rewritten, whole: not the capped or
+        // front-matter-stripped text the renderer saw.
+        let line_no = origin + self.body_line_offset;
+        let on_disk_line = disk.get(line_no)?;
+        // The write replaces exactly one character at `off`, so what has to hold is that the bytes
+        // up to and including it are the same in both texts — not that the whole line is. A
+        // pre-pass may legitimately rewrite the line's *tail* (`- [ ] a[^1]` is drawn as
+        // `- [ ] a¹`, `<kbd>x</kbd>` becomes a keycap), and demanding whole-line equality would
+        // refuse those perfectly ordinary checkboxes.
+        let end = off + cur.len_utf8();
+        // Matching prefixes only say the two texts agree there, not that a checkbox is there: a
+        // wrong position agrees with itself too.
+        (drawn_line.get(..end)? == on_disk_line.get(..end)?
+            && is_checkbox_state(on_disk_line, off, states))
+        .then_some((line_no, off, cur))
     }
 }
 
