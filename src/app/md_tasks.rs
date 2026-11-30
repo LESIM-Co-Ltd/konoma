@@ -3,6 +3,7 @@
 //! in-app editor: the write happens only after re-scanning the current file and confirming the
 //! target marker still matches what is on screen, so it cannot clobber a concurrent external edit.
 
+use super::md_render::front_matter_lines;
 use super::*;
 use crate::preview::markdown::{is_task_space, is_task_state, normalize_task_state};
 
@@ -23,16 +24,18 @@ impl App {
     /// and state characters stayed equal, silently writing the wrong line) cannot recur, because there
     /// is no second count left to *agree by coincidence*.
     ///
-    /// What **is** still verified, at write time, is genuinely position-based, not count-based: the
-    /// external-edit safety net principle #3 calls for.
+    /// What **is** still verified, at write time, is position-based too:
     ///   1. `state_at` → `(line, byte offset within that line)` in `pre_src` (`byte_to_line_offset`);
     ///   2. follow `pre_origin` back to the body line that line came from — a line a pre-pass invented
-    ///      (the footnotes section, the tail of a `<br>` split) has no origin at all;
+    ///      (the footnotes section, the tail of a `<br>` split) has no origin at all — and add the
+    ///      front matter lines taken off above the body when it was drawn;
     ///   3. require the line of the file that would be rewritten, **read fresh from disk right now**,
     ///      to be byte-identical up to and including the state char, which both proves the byte offset
-    ///      transfers verbatim and catches an external edit since the render;
-    ///   4. require that whole line to hold a checkbox there (`is_checkbox_state`), and not to be part
-    ///      of the file's front matter.
+    ///      transfers verbatim and catches an external edit since the render, and to hold a checkbox
+    ///      there (`is_checkbox_state`);
+    ///   4. require the **whole** file, drawn the same way as the screen but without the display cap,
+    ///      to have a checkbox at exactly that line, byte and state (`whole_file_has_task`). The
+    ///      screen shows only a prefix of a long file, which can parse differently from the whole.
     ///
     /// Anything that cannot be matched refuses (principle #3) — refusing costs the reader one
     /// keypress, writing to the wrong line costs them their file.
@@ -70,8 +73,7 @@ impl App {
         let states = opts.task_states.clone();
 
         // Read the full text once: the write is done against the full text (writing back a
-        // truncated prefix would blow away the end of the file). Only the verification below is
-        // matched to the range the renderer actually saw.
+        // truncated prefix would blow away the end of the file).
         let full_src = match std::fs::read_to_string(&path) {
             Ok(s) => s,
             Err(e) => {
@@ -82,18 +84,6 @@ impl App {
                 return;
             }
         };
-        // The renderer (`build_decorated`) only sees the prefix truncated by `preview::text::load`'s
-        // cap (MAX_BYTES/MAX_LINES). Premise: this prefix's byte positions match the raw file's from
-        // the start, so the (line, state_off) obtained below also holds for `full_src` — writing only
-        // against `full_src` keeps both safely consistent.
-        let (capped_lines, _) = crate::preview::text::cap_lines(full_src.as_bytes());
-        let capped = capped_lines.join("\n");
-        // The renderer also strips front matter before drawing, so `pre_origin` counts lines from
-        // below it: add back how many lines were taken off the top.
-        let line_offset = front_matter_lines(&capped, opts.front_matter);
-        // Whether a line *is* front matter is decided on the whole file: where the closing fence is
-        // past the preview's cap, the renderer drew the YAML as body text, checkboxes included.
-        let protected_lines = front_matter_lines(&full_src, opts.front_matter);
         let Some(cache) = self.md_cache.as_ref() else {
             self.flash = Some(crate::i18n::tr(self.lang, crate::i18n::Msg::TaskFileChanged).into());
             self.reload_preview();
@@ -110,10 +100,7 @@ impl App {
                 let origin = cache.pre_origin.get(line).copied().flatten()?;
                 // Everything below checks the very line that would be rewritten, whole: not the
                 // capped or front-matter-stripped text the renderer saw.
-                let line_no = origin + line_offset;
-                if line_no < protected_lines {
-                    return None;
-                }
+                let line_no = origin + cache.body_line_offset;
                 let on_disk_line = full_src.split('\n').nth(line_no)?;
                 // The write replaces exactly one character at `off`, so what has to hold is that the
                 // bytes up to and including it are the same in both texts — not that the whole line
@@ -129,7 +116,8 @@ impl App {
                 // there: a wrong position agrees with itself too.
                 (a == b && is_checkbox_state(on_disk_line, off, &states))
                     .then_some((line_no, off, cur))
-            });
+            })
+            .filter(|&at| self.whole_file_has_task(&path, &full_src, cache.render_width, at));
         let Some((line_no, state_off, cur)) = matched else {
             self.flash = Some(crate::i18n::tr(self.lang, crate::i18n::Msg::TaskFileChanged).into());
             self.reload_preview();
@@ -174,21 +162,36 @@ impl App {
         // Redraw (discard md_cache). Since the item count is unchanged, focus stays on the same checkbox.
         self.reload_preview();
     }
-}
 
-/// How many lines at the top of `text` are front matter, by the same rule the renderer strips it
-/// with (0 with none, or the setting off). Counted against the body's `split`, since the body keeps
-/// blank lines at its end that `lines` would not count.
-fn front_matter_lines(text: &str, enabled: bool) -> usize {
-    if !enabled {
-        return 0;
-    }
-    match crate::preview::markdown::strip_front_matter(text) {
-        (Some(_), body) => text
-            .lines()
-            .count()
-            .saturating_sub(body.split('\n').count()),
-        (None, _) => 0,
+    /// Whether the whole of `full_src` draws a checkbox whose state character `state` is at byte
+    /// `off` of file line `line_no`. The text is prepared and drawn as the screen's is (line
+    /// endings, options, `<details>` state, width), only without the display cap and its notice.
+    /// Nothing is kept: no picture is requested and the renderer's `<details>` state is put back.
+    pub(super) fn whole_file_has_task(
+        &self,
+        path: &Path,
+        full_src: &str,
+        width: u16,
+        (line_no, off, state): (usize, usize, char),
+    ) -> bool {
+        let text = full_src.lines().collect::<Vec<_>>().join("\n");
+        let line_offset = front_matter_lines(&text, self.doc_options().front_matter);
+        let details = crate::preview::markdown::current_details_states();
+        let refusals = Default::default();
+        let drawn = self.with_picture_slots(path, width, &refusals, |slots| {
+            self.render_as_shown(&text, width, self.decorated_code_style(), slots)
+        });
+        crate::preview::markdown::set_details_open(details);
+        drawn.extras.tasks.iter().any(|&(c, byte)| {
+            c == state
+                && crate::preview::markdown::byte_to_line_offset(&drawn.pre_src, byte).is_some_and(
+                    |(line, at)| {
+                        at == off
+                            && drawn.pre_origin.get(line).copied().flatten()
+                                == line_no.checked_sub(line_offset)
+                    },
+                )
+        })
     }
 }
 

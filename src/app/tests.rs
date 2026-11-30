@@ -24278,7 +24278,8 @@ fn md_task_toggle_never_writes_into_front_matter_closed_past_the_cap() {
                     );
                     checked += 1;
                 }
-                // With front matter off, those lines are body like any other.
+                // With front matter off, the whole file still reads those lines as a metadata
+                // block, which holds no tasks.
                 let mut cfg = task_states_config();
                 cfg.ui.md_frontmatter = false;
                 std::fs::write(&f, &src).unwrap();
@@ -24286,7 +24287,7 @@ fn md_task_toggle_never_writes_into_front_matter_closed_past_the_cap() {
                 app.tab.focused_item = Some(task_items(&app)[0]);
                 app.md_toggle_focused_task();
                 assert!(
-                    std::fs::read_to_string(&f).unwrap() == src.replacen("[ ]", "[x]", 1),
+                    std::fs::read_to_string(&f).unwrap() == src,
                     "front matter off ({close})"
                 );
                 checked += 1;
@@ -24294,6 +24295,238 @@ fn md_task_toggle_never_writes_into_front_matter_closed_past_the_cap() {
         }
     }
     assert_eq!(checked, 2 * 2 * 2 * 3);
+}
+
+/// Filler of `lines` short lines, or of one line past the byte cap, behind `prefix`.
+fn task_cap_filler(prefix: &str, past_bytes: bool) -> String {
+    if past_bytes {
+        format!("{prefix}{}\n", "a".repeat(konoma_widgets::text::MAX_BYTES))
+    } else {
+        format!("{prefix}pad\n").repeat(5200)
+    }
+}
+
+/// A box shown by the capped preview is written only if the whole file has it too. Each shape comes
+/// as a pair: with the closing line of a metadata block past the cap (the box is metadata: nothing is
+/// written) and without it (exactly the state character changes).
+#[test]
+fn md_task_toggle_follows_the_whole_file_when_the_cap_changes_the_parse() {
+    let (_dir, root) = task_tmp("konoma_task_whole_pair");
+    let f = root.join("doc.md");
+    // (name, head, filler line prefix, closing lines, tail kept in both halves)
+    let mut shapes: Vec<(&str, &str, &str, &str, &str)> = Vec::new();
+    for close in ["---\n", "...\n"] {
+        shapes.extend([
+            ("plain", "\n---\n- [{ }] box\n", "", close, ""),
+            ("top", "---\n- [{ }] box\n", "", close, ""),
+            (
+                "custom state with a definition",
+                "\n---\n- [{/}] box\n[/]: /url\n",
+                "",
+                close,
+                "",
+            ),
+            // No definition: the footnote section's own rule would close the block.
+            (
+                "footnote reference and br",
+                "a[^1] b<br>c\n\n---\n- [{ }] box a[^1]<br>b\n",
+                "",
+                close,
+                "",
+            ),
+            (
+                "details body",
+                "<details open>\n<summary>s</summary>\n\n---\n- [{ }] box\n",
+                "",
+                close,
+                "\n</details>\n",
+            ),
+        ]);
+    }
+    shapes.push((
+        "alert body",
+        "> [!NOTE]\n> x\n>\n> ---\n> - [{ }] box\n",
+        "> ",
+        "> ---\n",
+        "",
+    ));
+    shapes.push((
+        "alert body, dots",
+        "> [!NOTE]\n> x\n>\n> ---\n> - [{ }] box\n",
+        "> ",
+        "> ...\n",
+        "",
+    ));
+    // `+++` is not read as a metadata block, so its box is a task either way.
+    shapes.push(("pluses", "\n+++\n- [{ }] box\n", "", "+++\n", ""));
+    let mut checked = 0usize;
+    for (name, head, prefix, close, tail) in shapes {
+        let (head, boxes) = parse_task_template(head);
+        for past_bytes in [false, true] {
+            let filler = task_cap_filler(prefix, past_bytes);
+            for closed in [true, false] {
+                let closer = if closed { close } else { "" };
+                let lf = format!("{head}{filler}{closer}{tail}");
+                for crlf in [false, true] {
+                    let src = if crlf {
+                        lf.replace('\n', "\r\n")
+                    } else {
+                        lf.clone()
+                    };
+                    // The CR of every line above the box moves it.
+                    let at = boxes[0]
+                        + if crlf {
+                            head[..boxes[0]].matches('\n').count()
+                        } else {
+                            0
+                        };
+                    for front_matter in [true, false] {
+                        let case = format!(
+                            "{name} {close:?} bytes={past_bytes} closed={closed} crlf={crlf} fm={front_matter}"
+                        );
+                        let mut cfg = task_states_config();
+                        cfg.ui.md_frontmatter = front_matter;
+                        std::fs::write(&f, &src).unwrap();
+                        let mut app = open_reparse_doc(&root, cfg);
+                        let items = task_items(&app);
+                        assert_eq!(items.len(), 1, "premise: the box is on screen: {case}");
+                        app.tab.focused_item = Some(items[0]);
+                        app.flash = None;
+                        app.md_toggle_focused_task();
+                        let after = std::fs::read_to_string(&f).unwrap();
+                        if closed && name != "pluses" {
+                            assert!(after == src, "written: {case}");
+                            assert_eq!(
+                                app.flash.as_deref(),
+                                Some(crate::i18n::tr(app.lang, crate::i18n::Msg::TaskFileChanged)),
+                                "{case}"
+                            );
+                        } else {
+                            let mut expected = src.clone();
+                            let next = match &src[at..at + 1] {
+                                " " => "x",
+                                _ => " ",
+                            };
+                            expected.replace_range(at..at + 1, next);
+                            assert!(after == expected, "not the one state character: {case}");
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 13 * 2 * 2 * 2 * 2);
+}
+
+/// Documents put together from constructs that open before the box and close after a long filler.
+/// The reference is the same document with a short filler, which the preview shows whole: a toggle
+/// of the long one writes exactly when that box is on screen in both, and writes the same bytes.
+#[test]
+fn md_task_toggle_of_a_capped_file_matches_the_same_document_shown_whole() {
+    let (_dir, root) = task_tmp("konoma_task_whole_shapes");
+    let heads = [
+        "",
+        "\n---\n",
+        "---\n",
+        "text\n\n---\n",
+        "<details>\n<summary>s</summary>\n\n",
+        "<details open>\n<summary>s</summary>\n\n",
+        "```\n",
+        "<!--\n",
+        "$$\n",
+        "> [!NOTE]\n> a\n\n",
+        "a[^1]<br>b\n\n",
+    ];
+    let tails = [
+        "",
+        "---\n",
+        "...\n",
+        "\n</details>\n",
+        "```\n",
+        "-->\n",
+        "$$\n",
+        "\n[^1]: n\n",
+    ];
+    // The box's file with `filler` pad lines, toggled once: (boxes on screen, bytes changed).
+    let run = |head: &str, tail: &str, filler: usize| -> (usize, Option<(usize, String)>) {
+        let before = format!("{head}- [ ] box\n{}", "pad\n".repeat(filler));
+        let src = format!("{before}{tail}");
+        let (after, boxes) = toggle_nth_task(&root, &src, 0);
+        let changed = (after != src).then(|| {
+            let at = src.bytes().zip(after.bytes()).position(|(a, b)| a != b);
+            let at = at.expect("a toggle keeps the length");
+            assert_eq!(after.len(), src.len());
+            assert_eq!(after[at + 1..], src[at + 1..]);
+            (at, after[at..at + 1].to_string())
+        });
+        (boxes, changed)
+    };
+    let (mut documents, mut written, mut refused) = (0usize, 0usize, 0usize);
+    let mut failures = Vec::new();
+    for head in heads {
+        for tail in tails {
+            let (short_boxes, short) = run(head, tail, 3);
+            let (long_boxes, long) = run(head, tail, 5200);
+            documents += 1;
+            if long.is_some() {
+                written += 1;
+            } else if long_boxes > 0 {
+                refused += 1;
+            }
+            let expected = if long_boxes > 0 && short_boxes > 0 {
+                short
+            } else {
+                None
+            };
+            if long != expected {
+                failures.push(format!(
+                    "{head:?} .. {tail:?}: long {long:?} ({long_boxes}), whole {expected:?} ({short_boxes})"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert_eq!(documents, 11 * 8);
+    assert!(written >= 30, "only {written} writes");
+    assert!(refused >= 5, "only {refused} refusals");
+}
+
+/// The check draws the whole file as the screen does, `<details>` the reader opened included, and
+/// leaves the screen's state and the pictures alone.
+#[test]
+fn md_task_toggle_check_of_the_whole_file_keeps_details_and_pictures() {
+    let (_dir, root) = task_tmp("konoma_task_whole_state");
+    let f = root.join("doc.md");
+    let src = format!(
+        "<details>\n<summary>s</summary>\n\n- [ ] inside\n\n</details>\n\n{}\n```mermaid\ngraph TD; A-->B\n```\n\n$$x^2$$\n\n![r](https://example.invalid/a.png)\n\n<details open>\n<summary>t</summary>\n\nlate\n\n</details>\n",
+        "pad\n".repeat(5200)
+    );
+    std::fs::write(&f, &src).unwrap();
+    let mut app = open_reparse_doc(&root, task_states_config());
+    app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+    assert!(task_items(&app).is_empty(), "premise: closed");
+    app.toggle_details(0);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 60)).unwrap();
+    term.draw(|fr| crate::ui::render(fr, &mut app)).unwrap();
+    let items = task_items(&app);
+    assert_eq!(items.len(), 1, "opened by the reader");
+
+    let states = crate::preview::markdown::current_details_states();
+    let pictures = app.md_images.cache.len();
+    let flash = app.flash.clone();
+    let at = src.lines().position(|l| l == "- [ ] inside").unwrap();
+    assert!(app.whole_file_has_task(&f, &src, 99, (at, 3, ' ')));
+    assert!(!app.whole_file_has_task(&f, &src, 99, (at, 3, 'x')));
+    assert!(!app.whole_file_has_task(&f, &src, 99, (at + 1, 3, ' ')));
+    assert_eq!(crate::preview::markdown::current_details_states(), states);
+    assert_eq!(app.md_images.cache.len(), pictures);
+    assert_eq!(app.flash, flash);
+    assert!(app.md_scope_refusals.borrow().is_empty());
+
+    app.tab.focused_item = Some(items[0]);
+    app.md_toggle_focused_task();
+    assert!(std::fs::read_to_string(&f).unwrap() == src.replacen("[ ]", "[x]", 1));
 }
 
 /// Below front matter, boxes stay writable, in a file longer than either cap too.
