@@ -1556,25 +1556,6 @@ fn replace_task_checkbox(
 
 // ---- Task-list checkboxes (interactive: Tab focus / Space toggle, wired by the app) ----
 
-/// The configured task states that really are checkbox states in the document `src`: when the
-/// document defines `[c]: url`, a `[c]` in it is a reference link, not a custom task. The GFM states
-/// (space, `x`, `X`) are checkboxes whatever is defined, as pulldown-cmark itself reads them.
-///
-/// `src` has to be the whole document: a definition applies from anywhere in it.
-pub fn task_states_in(src: &str, states: &[char]) -> Vec<char> {
-    let is_gfm = |c: char| matches!(c, ' ' | 'x' | 'X');
-    if states.iter().all(|&c| is_gfm(c)) {
-        return states.to_vec();
-    }
-    let parser = pulldown_cmark::Parser::new_ext(src, model::parse_options());
-    let definitions = parser.reference_definitions();
-    states
-        .iter()
-        .copied()
-        .filter(|&c| is_gfm(c) || definitions.get(c.encode_utf8(&mut [0; 4])).is_none())
-        .collect()
-}
-
 /// The state char if the (whitespace-trimmed) line starts with a task marker (`- [<c>] `, where
 /// `<c>` is a recognized state — ` `/`x`/`X` always, plus the configured custom states), together
 /// with the **byte offset of that state char within `t`**, which the caller turns into the absolute

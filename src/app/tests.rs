@@ -23582,12 +23582,12 @@ fn md_task_toggle_below_front_matter_ignores_trailing_blank_lines() {
 }
 
 #[test]
-fn md_task_toggle_skips_a_state_that_is_drawn_as_a_reference_link() {
+fn md_task_toggle_writes_a_custom_state_that_has_a_reference_definition() {
     let (_dir, root) = task_tmp("konoma_task_refdef");
-    let src = "- [/] link\n- [ ] visible\n\n[/]: /url\n";
+    let src = "- [/] custom\n- [ ] visible\n\n[/]: /url\n";
     let (after, boxes) = toggle_nth_task(&root, src, 0);
-    assert_eq!(boxes, 1);
-    assert_eq!(after, src.replace("[ ]", "[x]"));
+    assert_eq!(boxes, 2);
+    assert_eq!(after, src.replace("[/] custom", "[ ] custom"));
 }
 
 #[test]
@@ -23677,7 +23677,7 @@ fn md_task_toggle_changes_one_state_char_across_document_shapes() {
     let bodies = [
         "- [{ }] plain\n- [{x}] done\n* [{X}] big\n+ [{/}] custom\n",
         "- [{ }] task\nABCD",
-        "- [/] link\n- [{ }] visible\n\n[/]: /url\n\ntext",
+        "- [{/}] custom\n- [{ }] visible\n\n[/]: /url\n\ntext",
         "- [{\t}] tab state\n-\t[{/}] tab gap\n-\t[{ }] gfm gap\n- [{ }]\ttab after\n- [{x}]",
         "- [{ }] 日本語\n  - [{/}] 子の項目\n    - [{x}] 孫\n\n- [{ }] ゆるい",
         "> - [{ }] quoted\n> - [{/}] 引用\n>\n> > - [{x}] twice",
@@ -23834,56 +23834,162 @@ fn md_task_items_follow_the_record_each_marker_carries() {
     assert!(boxes.iter().all(|s| s.style == md::task_marker_style()));
 }
 
-/// `[/]` is a link, not a box, wherever the definition and the text are: the file is left alone.
+fn link_targets(app: &App) -> Vec<String> {
+    app.md_items
+        .iter()
+        .filter_map(|it| match &it.kind {
+            MdItemKind::Link { target } => Some(target.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Toggles the `nth` box until the state comes round again: each write changes the one character at
+/// `at` to the next state, and the file ends as it began.
+fn assert_full_task_cycle(root: &std::path::Path, src: &str, nth: usize, boxes: usize, at: usize) {
+    let states = [' ', 'x', '/'];
+    let first = src[at..].chars().next().unwrap();
+    let from = states.iter().position(|&s| s == first).unwrap();
+    let mut current = src.to_string();
+    for step in 1..=states.len() {
+        let (after, shown) = toggle_nth_task(root, &current, nth);
+        assert_eq!(shown, boxes, "step {step}");
+        let mut expected = src.to_string();
+        let next = states[(from + step) % states.len()];
+        expected.replace_range(at..at + 1, &next.to_string());
+        assert!(
+            after == expected,
+            "step {step}: wrong write: {:?}",
+            &after[..after.len().min(80)]
+        );
+        current = after;
+    }
+    assert!(current == src);
+}
+
+/// A definition that only a pre-pass makes valid, or that lies past the display cap, does not
+/// matter: `[c]` at the start of a bullet item is a checkbox and cycles like any other.
 #[test]
-fn md_task_state_defined_as_a_link_is_never_a_box_in_a_reparsed_body() {
-    let (_dir, root) = task_tmp("konoma_task_refdef_reparsed");
-    let bodies = [
-        "<details open>\n<summary>s</summary>\n- [/] link\n</details>\n",
-        "<details open>\n<summary>s</summary>\n<details open>\n<summary>t</summary>\n- [/] link\n</details>\n</details>\n",
-        "> [!NOTE]\n> - [/] link\n",
-        "> <details open>\n> <summary>s</summary>\n> - [/] link\n> </details>\n",
-        "> - [/] link\n",
-        "- [/] link\n",
+fn md_task_custom_state_is_a_box_wherever_its_definition_hides() {
+    let (_dir, root) = task_tmp("konoma_task_refdef_hidden");
+    let sources = [
+        format!(
+            "- [/] link\n\n{}paragraph\n<br>\n[/]: /url\n",
+            "\n".repeat(5000)
+        ),
+        "<details open>\n<summary>s</summary>\n[/]: /url\n- [x] task\n</details>\n".to_string(),
+        format!("- [/] link\n\n{}[/]: /url\n", "\n".repeat(4998)),
+        format!(
+            "- [/] link\n\n<!--{}-->\n\n[/]: /url\n",
+            "a".repeat(konoma_widgets::text::MAX_BYTES)
+        ),
     ];
-    let mut checked = 0usize;
-    for body in bodies {
-        for src in [
-            format!("{body}\n[/]: /url\n"),
-            format!("[/]: /url\n\n{body}"),
-            format!("{body}\n> [/]: /url\n"),
-        ] {
-            let src = format!("{src}\n- [ ] real\n");
-            let (after, boxes) = toggle_nth_task(&root, &src, 0);
-            assert_eq!(boxes, 1, "{src:?}");
-            assert_eq!(after, src.replace("[ ] real", "[x] real"), "{src:?}");
-            // The cycle skips the state that would turn the box into a link.
-            let (after, _) = toggle_nth_task(&root, &after, 0);
-            assert_eq!(after, src, "{src:?}");
-            checked += 1;
+    for src in &sources {
+        let at = src.find("- [").unwrap() + 3;
+        assert_full_task_cycle(&root, src, 0, 1, at);
+    }
+}
+
+/// Every custom state, definition placement and list shape: the same boxes, writing the same
+/// bytes, as with no definition at all.
+#[test]
+fn md_task_custom_states_ignore_definitions_across_shapes() {
+    let (_dir, root) = task_tmp("konoma_task_refdef_matrix");
+    let mut cfg = Config::default();
+    let states = [' ', 'x', '/', 'a', '-'];
+    cfg.ui.md_task_states = states.map(String::from).to_vec();
+    let shapes = [
+        ("tight", "- [{S}] one\n- [{S}] two\n"),
+        ("loose", "- [{S}] one\n\n- [{S}] two\n"),
+        (
+            "details",
+            "<details open>\n<summary>s</summary>\n\n- [{S}] one\n\n</details>\n",
+        ),
+        (
+            "glued details",
+            "<details open>\n<summary>s</summary>\n- [{S}] one\n- [{S}] two\n</details>\n",
+        ),
+        ("alert", "> [!NOTE]\n> - [{S}] one\n> - [{S}] two\n"),
+        ("quote", "> - [{S}] one\n> - [{S}] two\n"),
+        ("nested", "- [{ }] p\n  - [{S}] one\n    - [{S}] two\n"),
+    ];
+    let past_cap = "\n".repeat(5000);
+    let mut toggled = 0usize;
+    let mut docs = 0usize;
+    for state in ['/', 'a', '-'] {
+        let def = format!("[{state}]: /url\n");
+        for (shape, body) in shapes {
+            let body = body.replace('S', &state.to_string());
+            let placed = [
+                ("none", body.clone()),
+                ("end", format!("{body}\n{def}")),
+                (
+                    "in details",
+                    format!("{body}\n<details>\n<summary>d</summary>\n\n{def}\n</details>\n"),
+                ),
+                ("outside, above", format!("{def}\n{body}")),
+                ("past the cap", format!("{body}\n{past_cap}{def}")),
+                ("after <br>", format!("{body}\npara\n<br>\n{def}")),
+                (
+                    "after <br> past the cap",
+                    format!("{body}\n{past_cap}para\n<br>\n{def}"),
+                ),
+            ];
+            for (placement, lf) in placed {
+                for template in [lf.clone(), lf.replace('\n', "\r\n")] {
+                    let what = format!("{state:?} {shape}, definition {placement}");
+                    let (src, boxes) = parse_task_template(&template);
+                    let f = root.join("doc.md");
+                    docs += 1;
+                    for (nth, &at) in boxes.iter().enumerate() {
+                        std::fs::write(&f, &src).unwrap();
+                        let mut app = open_reparse_doc(&root, cfg.clone());
+                        let items = task_items(&app);
+                        assert_eq!(items.len(), boxes.len(), "{what}");
+                        assert_eq!(link_targets(&app), Vec::<String>::new(), "{what}");
+                        app.tab.focused_item = Some(items[nth]);
+                        app.md_toggle_focused_task();
+                        let old = src[at..].chars().next().unwrap();
+                        let i = states.iter().position(|&s| s == old).unwrap();
+                        let mut expected = src.clone();
+                        expected
+                            .replace_range(at..at + 1, &states[(i + 1) % states.len()].to_string());
+                        let after = std::fs::read_to_string(&f).unwrap();
+                        assert!(after == expected, "{what}, box {nth}: wrong write");
+                        toggled += 1;
+                    }
+                }
+            }
         }
     }
-    assert_eq!(checked, 18);
+    assert_eq!(docs, 3 * 7 * 7 * 2);
+    assert!(toggled >= 500, "only {toggled} toggles");
 }
 
+/// Everything but `[c]` + space or end of line at the start of a bullet item resolves as ordinary
+/// Markdown: the longer link forms, text further on, ordered items, characters not configured.
 #[test]
-fn md_task_state_defined_past_the_display_cap_is_not_written() {
-    let (_dir, root) = task_tmp("konoma_task_refdef_cap");
-    let by_lines = format!("- [/] link\n\n{}[/]: /url\n", "\n".repeat(4998));
-    let by_bytes = format!(
-        "- [/] link\n\n<!--{}-->\n\n[/]: /url\n",
-        "a".repeat(konoma_widgets::text::MAX_BYTES)
-    );
-    for src in [by_lines, by_bytes] {
-        // The preview cannot see the definition, so it draws the box; the write reads it all.
-        let (after, boxes) = toggle_nth_task(&root, &src, 0);
-        assert_eq!(boxes, 1);
-        assert!(after == src, "written");
+fn md_task_other_bracket_forms_stay_links() {
+    let (_dir, root) = task_tmp("konoma_task_still_links");
+    let body = "- [/][] collapsed\n- [/][ref] full\n- [/](/inline) inline\n- text [/] mid\n- [?] unconfigured\n- [/] box then [/] link\n\nmid [/] paragraph\n\n1. [/] ordered\n";
+    let targets = [
+        "/url", "/r", "/inline", "/url", "/q", "/url", "/url", "/url",
+    ];
+    let defs = "\n[/]: /url\n[ref]: /r\n[?]: /q\n";
+    let quoted: String = body.lines().map(|l| format!("> {l}\n")).collect();
+    for src in [
+        format!("{body}{defs}"),
+        format!("<details open>\n<summary>s</summary>\n\n{body}\n</details>\n{defs}"),
+        format!("> [!NOTE]\n{quoted}{defs}"),
+    ] {
+        std::fs::write(root.join("doc.md"), &src).unwrap();
+        let app = open_reparse_doc(&root, task_states_config());
+        assert_eq!(link_targets(&app), targets, "{src:?}");
+        assert_eq!(task_items(&app).len(), 1, "{src:?}");
     }
 }
 
-/// GFM's own states stay checkboxes whatever the document defines, and a definition matches its
-/// label regardless of case.
+/// GFM's own states stay checkboxes whatever the document defines.
 #[test]
 fn md_task_gfm_states_win_over_link_definitions() {
     let (_dir, root) = task_tmp("konoma_task_gfm_refdef");
@@ -23897,10 +24003,46 @@ fn md_task_gfm_states_win_over_link_definitions() {
             "{src:?}"
         );
     }
-    assert_eq!(
-        crate::preview::markdown::task_states_in("[A]: /u\n", &[' ', 'x', 'a', 'b']),
-        [' ', 'x', 'b']
-    );
+}
+
+/// A custom state that is also a delimiter keeps its box whatever follows it, so toggling goes all
+/// the way round and ends on the original file.
+#[test]
+fn md_task_toggle_cycles_through_delimiter_states() {
+    let (_dir, root) = task_tmp("konoma_task_delimiter_state");
+    let f = root.join("doc.md");
+    let mut checked = 0usize;
+    for c in ["*", "_", "~", "^"] {
+        let mut cfg = Config::default();
+        cfg.ui.md_task_states = [" ", "x", c].map(String::from).to_vec();
+        for template in [
+            "- [{c}] a{c}\n",
+            "- [{c}] a\n",
+            "- [{c}] a{c}{c}\n",
+            "- [{c}] a{c}\n\n- plain\n",
+            "- [{c}] $m$ a{c}\n",
+        ] {
+            for def in ["", "\n[{c}]: /url\n"] {
+                let src = format!("{template}{def}").replace("{c}", c);
+                std::fs::write(&f, &src).unwrap();
+                for next in [" ", "x", c] {
+                    let mut app = open_reparse_doc(&root, cfg.clone());
+                    let items = task_items(&app);
+                    assert_eq!(items.len(), 1, "{src:?} before {next:?}");
+                    app.tab.focused_item = Some(items[0]);
+                    app.md_toggle_focused_task();
+                    assert_eq!(
+                        std::fs::read_to_string(&f).unwrap(),
+                        src.replacen(&format!("- [{c}]"), &format!("- [{next}]"), 1),
+                        "{src:?}"
+                    );
+                }
+                assert_eq!(std::fs::read_to_string(&f).unwrap(), src);
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 4 * 5 * 2);
 }
 
 #[test]
@@ -23936,8 +24078,8 @@ fn md_task_toggle_changes_only_the_focused_box_among_links_and_containers() {
         "<details open>\n<summary>s [](/s)</summary>\n- [{ }] [](/u)\n- [{ }] in\n</details>\n\n- [{x}] [](/after)",
         "> [!NOTE]\n> [](/n)\n> - [{ }] [](/u)\n> - [{/}] alert\n\n- [{ }] after",
         "| [](/t) | b |\n|---|---|\n| [a](/1) [](/2) | [](/3) |\n\n- [{ }] [](/u)\n- [{ }] below",
-        "[/]: /url\n\n- [/] link [](/u)\n- [{ }] [](/v)\n- [{x}] last\n\n<details open>\n<summary>s</summary>\n- [/] link\n- [{ }] [](/w)\n</details>",
-        "> [!TIP]\n> - [/] link\n> - [{ }] [][/]\n\n- [{ }] [][ref]\n- [{x}] tail\n\n[/]: /url\n[ref]: /r",
+        "[/]: /url\n\n- [{/}] custom [](/u)\n- [{ }] [](/v)\n- [{x}] last\n\n<details open>\n<summary>s</summary>\n- [{/}] custom\n- [{ }] [](/w)\n</details>",
+        "> [!TIP]\n> - [{/}] custom\n> - [{ }] [][/]\n\n- [{ }] [][ref]\n- [{x}] tail\n\n[/]: /url\n[ref]: /r",
     ];
     let mut failures = Vec::new();
     let mut toggled = 0usize;
@@ -23946,7 +24088,6 @@ fn md_task_toggle_changes_only_the_focused_box_among_links_and_containers() {
             let lf = format!("{head}{body}\n");
             for template in [lf.clone(), lf.replace('\n', "\r\n")] {
                 let (src, boxes) = parse_task_template(&template);
-                let defined = src.contains("[/]: /url");
                 for (nth, &at) in boxes.iter().enumerate() {
                     let (after, shown) = toggle_nth_task(&root, &src, nth);
                     if shown != boxes.len() {
@@ -23955,7 +24096,7 @@ fn md_task_toggle_changes_only_the_focused_box_among_links_and_containers() {
                     }
                     let next = match src[at..].chars().next().unwrap() {
                         ' ' => "x",
-                        'x' if !defined => "/",
+                        'x' => "/",
                         _ => " ",
                     };
                     let mut expected = src.clone();

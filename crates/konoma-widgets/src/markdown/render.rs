@@ -154,9 +154,10 @@
 //! holds without checking.
 #![allow(dead_code)]
 
+use std::borrow::Cow;
 use std::ops::Range;
 
-use pulldown_cmark::{Alignment, Event, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CowStr, Event, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -513,15 +514,12 @@ pub fn render_doc_aligned(
     math_on: bool,
     aligns: BlockAligns,
 ) -> RenderOut {
-    // Taken from the whole document here, so that a re-parsed `<details>` or alert body, which
-    // cannot see the definitions outside itself, inherits the answer.
-    let document_tasks = super::task_states_in(src, tasks);
     let (mut w, ctx) = new_top_writer(
         width,
         code,
         theme,
         icons,
-        &document_tasks,
+        tasks,
         slot_of,
         mermaid_slot,
         mermaid_caption,
@@ -574,7 +572,7 @@ pub fn render_doc_aligned(
                     classes: classes.clone(),
                     attrs: attrs.clone(),
                 };
-                render_heading(&mut w, doc, src, *level, inline.clone(), &meta);
+                render_heading(&mut w, doc, src, *level, inline.clone(), &meta, None);
             }
             BlockKind::Paragraph { inline } => {
                 render_paragraph_dispatch(
@@ -788,9 +786,6 @@ pub fn render_doc_diff(
     math_on: bool,
     aligns: BlockAligns,
 ) -> DiffRenderOut {
-    // Each side's blocks are read with that version's own link definitions.
-    let old_tasks = super::task_states_in(old_src, tasks);
-    let new_tasks = super::task_states_in(new_src, tasks);
     let (mut w, ctx) = new_top_writer(
         width,
         code,
@@ -809,11 +804,9 @@ pub fn render_doc_diff(
     for op in ops {
         match *op {
             super::diff::BlockOp::Equal { new: n } => {
-                w.tasks = &new_tasks;
                 render_block(&new.blocks[n], &mut w, new, new_src, ctx);
             }
             super::diff::BlockOp::Insert { new: n } => {
-                w.tasks = &new_tasks;
                 render_marked_block(
                     &mut w,
                     new,
@@ -825,7 +818,6 @@ pub fn render_doc_diff(
                 );
             }
             super::diff::BlockOp::Delete { old: o } => {
-                w.tasks = &old_tasks;
                 render_marked_block(
                     &mut w,
                     old,
@@ -837,7 +829,6 @@ pub fn render_doc_diff(
                 );
             }
             super::diff::BlockOp::Replace { old: o, new: n } => {
-                w.tasks = &old_tasks;
                 render_marked_block(
                     &mut w,
                     old,
@@ -847,7 +838,6 @@ pub fn render_doc_diff(
                     DiffMark::Removed,
                     &mut marks,
                 );
-                w.tasks = &new_tasks;
                 render_marked_block(
                     &mut w,
                     new,
@@ -1696,6 +1686,59 @@ fn events_iter<'a, 'e>(
     events.iter().map(|(ev, _)| ev.clone())
 }
 
+/// A custom task's `[c]`, starting at byte `open`, as the text it is. pulldown-cmark can read part
+/// of it as Markdown, which a task marker never is:
+///
+/// * where the parsed text defines `[c]: url`, the whole `[c]` is a shortcut reference link, whose
+///   two events become the bracket characters;
+/// * otherwise a state that is a delimiter (`*`, `_`, `~`, `^`) can open emphasis, a subscript or a
+///   superscript that a later run closes, and that pair's two events become the one delimiter character each stands
+///   on: the state itself, and the closing character that ends the pair's range.
+///
+/// The events come out as many as before, and unchanged where neither happened.
+fn task_marker_as_text<'e, 'a>(
+    events: &'e [(Event<'a>, Range<usize>)],
+    open: usize,
+    state: char,
+) -> Cow<'e, [(Event<'a>, Range<usize>)]> {
+    // `[`, the state, `]`: a `[c][]`, `[c][ref]` or `[c](url)` link is longer and stays a link.
+    let marker = open..open + state.len_utf8() + 2;
+    // A pair opened by the state character itself; any later emphasis starts past the `]`.
+    let found = events.iter().enumerate().find(|(_, (ev, r))| match ev {
+        Event::Start(Tag::Link { .. }) => *r == marker,
+        Event::Start(Tag::Emphasis | Tag::Strikethrough | Tag::Subscript | Tag::Superscript) => {
+            r.start == open + 1
+        }
+        _ => false,
+    });
+    let Some((start, (Event::Start(tag), range))) = found else {
+        return Cow::Borrowed(events);
+    };
+    // No other element of the same kind spans exactly the same bytes, so this is its own end.
+    let kind = tag.to_end();
+    let Some(end) = events
+        .iter()
+        .position(|(ev, r)| matches!(ev, Event::End(e) if *e == kind) && r == range)
+    else {
+        return Cow::Borrowed(events);
+    };
+    let (first, last): (CowStr<'a>, CowStr<'a>) = if kind == TagEnd::Link {
+        ("[".into(), "]".into())
+    } else {
+        // The state is one delimiter character long, and so is what closes it.
+        (state.to_string().into(), state.to_string().into())
+    };
+    let first_at = if kind == TagEnd::Link {
+        open
+    } else {
+        range.start
+    };
+    let mut out = events.to_vec();
+    out[start] = (Event::Text(first), first_at..first_at + 1);
+    out[end] = (Event::Text(last), range.end - 1..range.end);
+    Cow::Owned(out)
+}
+
 /// Whether the byte at `pos` of `src` is escaped by a backslash — an odd run of `\` right before it.
 fn escaped_at(src: &str, pos: usize) -> bool {
     let b = src.as_bytes();
@@ -2074,6 +2117,7 @@ fn render_heading(
     level: u8,
     inline: Range<usize>,
     meta: &HeadingMeta,
+    task_marker: Option<(usize, char)>,
 ) {
     if w.pending_block_gap {
         w.emit_blank_row();
@@ -2092,11 +2136,13 @@ fn render_heading(
         None => (inline, Vec::new()),
     };
     w.heading_row_style = Some(heading_style);
-    walk_inline(
-        &mut inline_events(w.math.is_some(), src, &doc.events[text_range]),
-        w,
-        None,
-    );
+    // A setext heading can be the first thing in a task item; its `[c]` is the marker too.
+    let events = &doc.events[text_range];
+    let events = match task_marker {
+        Some((open, state)) => task_marker_as_text(events, open, state),
+        None => Cow::Borrowed(events),
+    };
+    walk_inline(&mut inline_events(w.math.is_some(), src, &events), w, None);
     if let Some(suffix) = meta.to_suffix() {
         w.append_span(Span::styled(suffix, w.styles.heading_meta()));
     }
@@ -5364,7 +5410,7 @@ fn render_block(block: &Block, w: &mut Writer<'_>, doc: &Doc<'_>, src: &str, ctx
                 classes: classes.clone(),
                 attrs: attrs.clone(),
             };
-            render_heading(w, doc, src, *level, inline.clone(), &meta);
+            render_heading(w, doc, src, *level, inline.clone(), &meta, None);
         }
         BlockKind::Paragraph { inline } => {
             if is_real_paragraph(src, block) {
@@ -5754,6 +5800,9 @@ fn render_item(
         }
     }
 
+    // Where a custom task's `[` is, and its state: `off` is the state character's, one byte on.
+    let task_marker = custom_task.map(|(state, off)| (item_src_start + off - 1, state));
+
     let mut rest = children;
     if let Some(first) = children.first() {
         if let BlockKind::Paragraph { inline } = &first.kind {
@@ -5788,19 +5837,15 @@ fn render_item(
                 // one `loose_first` just opened above (loose) — never a *second* blank-line push of
                 // its own; that is exactly what distinguishes this from `render_paragraph`, which this
                 // call deliberately bypasses for the item's own first child.
+                let events = &doc.events[inline.clone()];
+                let events = match task_marker {
+                    Some((open, state)) => task_marker_as_text(events, open, state),
+                    None => Cow::Borrowed(events),
+                };
                 if ctx.math_here {
-                    walk_inline_math(
-                        &mut events_iter_ranged(&doc.events[inline.clone()]),
-                        w,
-                        src,
-                        first.src.start,
-                    );
+                    walk_inline_math(&mut events_iter_ranged(&events), w, src, first.src.start);
                 } else {
-                    walk_inline(
-                        &mut inline_events(w.math.is_some(), src, &doc.events[inline.clone()]),
-                        w,
-                        None,
-                    );
+                    walk_inline(&mut inline_events(w.math.is_some(), src, &events), w, None);
                 }
                 // `loose_first == true`: this was a *real* paragraph — `end_paragraph()`'s own
                 // unconditional `pending_block_gap = true` applies, exactly as it would via
@@ -5820,6 +5865,20 @@ fn render_item(
                 w.pending_block_gap =
                     loose_first && !checkbox_shares_the_marker_row && !w.after_math;
             }
+        } else if let BlockKind::Heading {
+            level,
+            inline,
+            id,
+            classes,
+            attrs,
+        } = &first.kind
+        {
+            let meta = HeadingMeta {
+                id: id.clone(),
+                classes: classes.clone(),
+                attrs: attrs.clone(),
+            };
+            render_heading(w, doc, src, *level, inline.clone(), &meta, task_marker);
         } else {
             render_block(first, w, doc, src, ctx);
         }
@@ -10825,6 +10884,173 @@ mod tests {
     /// (`math: None` by construction — see `fresh_writer`'s own doc comment) to confirm the
     /// defensive fallback degrades to "render nothing" rather than panicking on the `unwrap` this
     /// function's own doc comment explains it deliberately does not use.
+    /// With and without `[c]: url`, a custom task item draws the same rows and records the same
+    /// positions: in the ordinary walk, the math walk and a setext heading that opens an item
+    /// (which draws no box either way, and must not turn into a link).
+    #[test]
+    fn a_reference_definition_changes_nothing_in_a_custom_task_item() {
+        let bodies = [
+            "- [/] one\n",
+            "- [/]\n",
+            "- [/] one\n\n- [/] two\n",
+            "- [/] $a$ then **b**\n- [/] x $c$\n",
+            "- [/] one\n\n  $$\n  d\n  $$\n",
+            "- [/] a\n  ---\n",
+            "- [/] a\n  ===\n",
+            "- [x]\n",
+            "- [a] upper case label\n",
+        ];
+        let mut checked = 0usize;
+        for body in bodies {
+            for math_on in [false, true] {
+                let draw = |src: &str| {
+                    let doc = Doc::parse(src);
+                    let math_slot = |_: &str, _: bool| MathSlot::Raw;
+                    let out = render_doc(
+                        &doc,
+                        src,
+                        80,
+                        CodeStyle::default(),
+                        "TwoDark",
+                        false,
+                        &[' ', 'x', '/', 'a'],
+                        &no_images,
+                        &no_mermaid,
+                        "Enter: full screen",
+                        true,
+                        &math_slot,
+                        math_on,
+                    );
+                    (lines_text(&out), out.tasks)
+                };
+                let plain = draw(body);
+                let defined = draw(&format!("{body}\n[/]: /u\n[x]: /u\n[A]: /u\n"));
+                assert_eq!(defined, plain, "{body:?} math {math_on}");
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 18);
+    }
+
+    /// A custom state that is also a delimiter (`*`, `_`, `~`, `^`) never pairs with a later run: one
+    /// box, the same screen with and without `[c]: url`, the closing character still there, and
+    /// emphasis written after the marker still drawn as emphasis.
+    #[test]
+    fn a_delimiter_task_state_never_opens_emphasis() {
+        use ratatui::style::Modifier;
+        let draw = |src: &str, state: char, math_on: bool| {
+            let doc = Doc::parse(src);
+            let math_slot = |_: &str, _: bool| MathSlot::Raw;
+            render_doc(
+                &doc,
+                src,
+                80,
+                CodeStyle::default(),
+                "TwoDark",
+                false,
+                &[' ', 'x', state],
+                &no_images,
+                &no_mermaid,
+                "Enter: full screen",
+                true,
+                &math_slot,
+                math_on,
+            )
+        };
+        let boxes = |out: &RenderOut| {
+            out.lines
+                .iter()
+                .flat_map(|l| l.spans.iter())
+                .filter(|s| crate::markdown::is_task_span(s))
+                .count()
+        };
+        // `{c}` is the state. Each tail must stay on screen as written.
+        let tails = [
+            "a{c}",
+            "a",
+            "a{c}{c}",
+            "a{c}{c}{c}",
+            "日本{c} tail",
+            "a{c} and b{c}",
+            "a\n  more{c}",
+        ];
+        let shapes = [
+            ("tight", "- [{c}] {t}\n"),
+            ("loose", "- [{c}] {t}\n\n- plain\n"),
+            ("setext", "- [{c}] {t}\n  ---\n"),
+            ("math", "- [{c}] $m$ {t} $n$\n"),
+            ("display math", "- [{c}] {t}\n\n  $$\n  d\n  $$\n"),
+        ];
+        let mut checked = 0usize;
+        for state in ['*', '_', '~', '^'] {
+            let c = state.to_string();
+            for tail in tails {
+                for (shape, template) in shapes {
+                    let src = template.replace("{t}", tail).replace("{c}", &c);
+                    let tail = tail.replace("{c}", &c);
+                    for math_on in [false, true] {
+                        let what = format!("{src:?} math {math_on}");
+                        let plain = draw(&src, state, math_on);
+                        let defined = draw(&format!("{src}\n[{c}]: /u\n"), state, math_on);
+                        let text = lines_text(&plain);
+                        assert_eq!(text, lines_text(&defined), "{what}");
+                        assert_eq!(plain.tasks, defined.tasks, "{what}");
+                        // A setext heading that opens an item draws no box, in any state.
+                        let want = usize::from(shape != "setext");
+                        assert_eq!(boxes(&plain), want, "{what}: {text:?}");
+                        assert_eq!(boxes(&defined), want, "{what}");
+                        let all = format!("{text:?}");
+                        for piece in tail.split("\n  ") {
+                            assert!(all.contains(piece), "{what}: {piece:?} not in {all}");
+                        }
+                        assert_eq!(plain.tasks.len(), want, "{what}");
+                        if want == 0 {
+                            assert!(all.contains(&format!("[{c}]")), "{what}: {all}");
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 4 * 7 * 5 * 2);
+
+        // Emphasis of its own, after the marker, is untouched.
+        let mut kept = 0usize;
+        for (state, body, word, modifier) in [
+            (
+                '*',
+                "- [*] important *really*\n",
+                "really",
+                Modifier::ITALIC,
+            ),
+            ('*', "- [*] **bold**\n", "bold", Modifier::BOLD),
+            ('*', "- [*] *a* b*\n", "a", Modifier::ITALIC),
+            (
+                '_',
+                "- [_] important _really_\n",
+                "really",
+                Modifier::ITALIC,
+            ),
+            ('_', "- [_] __bold__\n", "bold", Modifier::BOLD),
+            ('~', "- [~] ~~gone~~\n", "gone", Modifier::CROSSED_OUT),
+            ('*', "- [*] x **bold** y*\n", "bold", Modifier::BOLD),
+        ] {
+            for math_on in [false, true] {
+                let out = draw(body, state, math_on);
+                assert_eq!(boxes(&out), 1, "{body:?}");
+                assert!(
+                    out.lines.iter().flat_map(|l| l.spans.iter()).any(|s| {
+                        s.content.contains(word) && s.style.add_modifier.contains(modifier)
+                    }),
+                    "{body:?} math {math_on}: {:?}",
+                    out.lines
+                );
+                kept += 1;
+            }
+        }
+        assert_eq!(kept, 14);
+    }
+
     #[test]
     fn render_math_slot_with_no_math_context_at_all_renders_nothing() {
         let mut w = fresh_writer();
@@ -11904,17 +12130,22 @@ mod tests {
             );
         }
 
-        /// Each side of a diff is read with its own link definitions, including inside a
-        /// re-parsed `<details>` body that cannot see them itself.
+        /// A custom task's `[c]` is a checkbox whatever either side of a diff defines, so a
+        /// definition changes nothing that is drawn: not the boxes, not the rows, no `(url)`.
         #[test]
-        fn custom_task_states_follow_the_definitions_of_their_own_side() {
-            let plain = "<details open>\n<summary>s</summary>\n- [/] a\n</details>\n";
-            let defined = "<details open>\n<summary>s</summary>\n- [/] b\n</details>\n\n[/]: /u\n";
-            for (old_src, new_src, boxed) in [(plain, defined, "a"), (defined, plain, "a")] {
+        fn custom_task_states_do_not_depend_on_the_definitions_of_either_side() {
+            let bodies = [
+                "- [/] one\n- [/] two\n",
+                "- [/] one\n\n- [/] two\n",
+                "<details open>\n<summary>s</summary>\n- [/] one\n</details>\n",
+                "> [!NOTE]\n> - [/] one\n",
+                "> - [/] one\n>   - [/] two\n",
+            ];
+            let drawn = |old_src: &str, new_src: &str| {
                 let old = Doc::parse(old_src);
                 let new = Doc::parse(new_src);
                 let ops = crate::markdown::diff::block_ops(&old, &new, old_src, new_src);
-                let diff_out = render_doc_diff(
+                let out = render_doc_diff(
                     &old,
                     old_src,
                     &new,
@@ -11932,18 +12163,39 @@ mod tests {
                     &no_math,
                     false,
                     BlockAligns::default(),
-                );
-                let rows: Vec<String> = diff_out
-                    .out
+                )
+                .out;
+                let boxes: Vec<String> = out
                     .lines
                     .iter()
                     .filter(|l| l.spans.iter().any(crate::markdown::is_task_span))
                     .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
                     .collect();
-                assert_eq!(rows.len(), 1, "{old_src:?} -> {new_src:?}: {rows:?}");
-                assert!(rows[0].ends_with(boxed), "{rows:?}");
-                assert_eq!(diff_out.out.tasks.len(), 1);
+                let all: String = out
+                    .lines
+                    .iter()
+                    .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+                    .collect();
+                (boxes, all, out.tasks.len())
+            };
+            let mut checked = 0usize;
+            for body in bodies {
+                // A changed side, so that both versions' blocks are drawn.
+                let changed = body.replace("one", "uno");
+                let (boxes, _, tasks) = drawn(body, &changed);
+                assert!(!boxes.is_empty() && tasks == boxes.len(), "{body:?}");
+                for (old_defines, new_defines) in [(true, false), (false, true), (true, true)] {
+                    let def = |on: bool| if on { "\n[/]: /u\n" } else { "" };
+                    let old_src = format!("{body}{}", def(old_defines));
+                    let new_src = format!("{changed}{}", def(new_defines));
+                    let (got, all, got_tasks) = drawn(&old_src, &new_src);
+                    assert_eq!(got, boxes, "{old_src:?} -> {new_src:?}");
+                    assert_eq!(got_tasks, tasks, "{old_src:?} -> {new_src:?}");
+                    assert!(!all.contains("(/u)"), "{old_src:?} -> {new_src:?}: {all}");
+                    checked += 1;
+                }
             }
+            assert_eq!(checked, 15);
         }
 
         /// An `ImagePlacement.line` recorded for a block that survives unchanged (`Equal`) still

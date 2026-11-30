@@ -165,6 +165,8 @@ diff_view = "rendered"
 # Each element is one character. Default [" ", "x"] = GFM-standard incomplete ⇄ done.
 # e.g. [" ", "/", "x"] inserts an Obsidian-style "in progress [/]". Standard states show the Nerd Font
 # checkbox icon (or [ ]/[x] when ui.icons=false); custom states are shown as [/].
+# A configured custom state at the start of a bullet item is always a checkbox, even if a reference
+# definition such as [/]: url exists; write [/][] for a link there.
 # Keys: in the decorated view, Tab/⇧Tab cycles links and checkboxes → Enter toggles.
 # Toggling verifies the file before writing, and if it changed externally it reloads instead of writing (safe).
 # A box in a state not in the array is normalized to the first state. An invalid setting (2-char element,
