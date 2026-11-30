@@ -214,8 +214,9 @@ const MAX_DETAILS_DEPTH: usize = 64;
 /// `line_no`: not in the front matter, and its `[` is the first thing a bullet item holds, as
 /// pulldown-cmark reads the bytes with the preview's parser options. The one exception is the body
 /// of a `<details>` written without blank lines, which is raw HTML in the file and which the
-/// preview reads as Markdown: what follows the opening tags is read again by the same rule, and a
-/// box after a comment or other raw region left open there (`raw_region_open`) is refused.
+/// preview reads as Markdown: what follows the opening tags is read again by the same rule, and the
+/// box is refused unless the raw block up to it is only text and whole ordinary tags
+/// (`only_whole_tags_before`).
 /// Works from the event stream alone (no tree, no recursion), so nesting depth costs no stack.
 pub(super) fn source_has_task_box(
     src: &str,
@@ -232,15 +233,22 @@ pub(super) fn source_has_task_box(
     let mut text = std::borrow::Cow::Borrowed(src);
     // The file itself, then one more reading per `<details>` level.
     for level in 0..=MAX_DETAILS_DEPTH {
-        let block = match read_at(&text, at, level > 0) {
+        let block = match read_at(&text, at) {
             ReadAt::TaskBox => return true,
             ReadAt::Other => return false,
             ReadAt::Html(block) => block,
         };
-        let Some((rest, inside)) = block.after_details_tags(at) else {
+        let Some((body, inside)) = block.after_details_tags(at) else {
             return false;
         };
-        text = std::borrow::Cow::Owned(rest);
+        // Once, on the file's own block: deeper blocks are parts of it.
+        if level == 0 && !only_whole_tags_before(&block.text, body + inside, body) {
+            return false;
+        }
+        let Some(rest) = block.text.get(body..) else {
+            return false;
+        };
+        text = std::borrow::Cow::Owned(rest.to_string());
         at = inside;
     }
     false
@@ -255,14 +263,9 @@ enum ReadAt {
     Other,
 }
 
-/// With `in_details` (a re-reading of a `<details>` body), a raw region left open before the byte,
-/// or before the nested HTML block that holds it, makes the answer `Other`.
-fn read_at(text: &str, at: usize, in_details: bool) -> ReadAt {
+fn read_at(text: &str, at: usize) -> ReadAt {
     let mut item = false;
     let mut html: Option<HtmlText> = None;
-    let mut html_start = at;
-    // Where the Markdown reading has code, in order: tags named there open nothing.
-    let mut code = Vec::new();
     let options = konoma_markdown_core::model::parse_options();
     for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
         if let Some(block) = html.as_mut() {
@@ -278,15 +281,9 @@ fn read_at(text: &str, at: usize, in_details: bool) -> ReadAt {
             break;
         }
         let covers = range.contains(&at);
-        if matches!(event, Event::Code(_) | Event::Start(Tag::CodeBlock(_))) {
-            code.push(range.clone());
-        }
         match event {
             Event::Start(Tag::Item) => item |= bracket_opens_item(text, range.start, at),
-            Event::Start(Tag::HtmlBlock) if covers => {
-                html = Some(HtmlText::default());
-                html_start = range.start;
-            }
+            Event::Start(Tag::HtmlBlock) if covers => html = Some(HtmlText::default()),
             Event::Start(Tag::CodeBlock(_) | Tag::MetadataBlock(_))
             | Event::Code(_)
             | Event::Html(_)
@@ -297,14 +294,6 @@ fn read_at(text: &str, at: usize, in_details: bool) -> ReadAt {
             }
             _ => {}
         }
-    }
-    // What a nested block holds is checked when that block is read.
-    if in_details
-        && text
-            .get(..html_start)
-            .is_none_or(|before| raw_region_open(before, &code))
-    {
-        return ReadAt::Other;
     }
     match html {
         Some(block) => ReadAt::Html(block),
@@ -348,67 +337,70 @@ fn tabs_to_indented_code(text: &str, from: usize, to: usize) -> bool {
     gap.contains('\t') && column(marker_end, gap) - marker_end >= 5
 }
 
-/// Whether `text` leaves open a region where Markdown signs mean nothing: a comment, a CDATA
-/// section, a declaration (`<!` and a letter), a `<?` instruction, or a `<script>`, `<style>`,
-/// `<pre>` or `<textarea>` element. Nothing opens inside the `code` ranges (sorted by start); a
-/// region once open is closed wherever its closer stands. One pass: each search for a closer
-/// resumes the scan behind it.
-fn raw_region_open(text: &str, code: &[std::ops::Range<usize>]) -> bool {
-    let mut code = code.iter().peekable();
+/// Elements whose content a browser does not read as markup, or does not show.
+const RAW_TEXT_ELEMENTS: [&str; 12] = [
+    "script",
+    "style",
+    "pre",
+    "textarea",
+    "title",
+    "xmp",
+    "iframe",
+    "noembed",
+    "noframes",
+    "noscript",
+    "plaintext",
+    "template",
+];
+
+/// Whether `block[..end]`, a raw HTML block up to a box, is only text and whole ordinary tags.
+/// Refused: anything starting `<!` or `<?`, any tag of `RAW_TEXT_ELEMENTS` (closed or not), `</`
+/// without a letter, and a tag that cannot be read or does not end before `end`. No closer is
+/// searched for, and Markdown code gets no exemption: the file holds this as raw HTML. Past
+/// `body`, where lines may carry quote markers, a tag may not end with a `>` that is first on its
+/// line. One pass.
+fn only_whole_tags_before(block: &str, end: usize, body: usize) -> bool {
+    let Some(text) = block.get(..end) else {
+        return false;
+    };
+    let bytes = text.as_bytes();
     let mut i = 0;
     while let Some(found) = text.get(i..).and_then(|rest| rest.find('<')) {
         i += found;
-        while code.next_if(|r| r.end <= i).is_some() {}
-        if let Some(r) = code.peek().filter(|r| r.start <= i) {
-            i = r.end;
-            continue;
+        let name_at = match bytes.get(i + 1) {
+            Some(b'!' | b'?') => return false,
+            Some(b'/') if bytes.get(i + 2).is_some_and(u8::is_ascii_alphabetic) => i + 2,
+            Some(b'/') => return false,
+            Some(c) if c.is_ascii_alphabetic() => i + 1,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let Some(name_len) = bytes[name_at..]
+            .iter()
+            .position(|&c| c.is_ascii_whitespace() || matches!(c, b'/' | b'>'))
+        else {
+            return false;
+        };
+        let name = &bytes[name_at..name_at + name_len];
+        if name.iter().any(|c| b"<\"'=".contains(c))
+            || RAW_TEXT_ELEMENTS
+                .iter()
+                .any(|raw| name.eq_ignore_ascii_case(raw.as_bytes()))
+        {
+            return false;
         }
-        let rest = &text[i..];
-        let after =
-            |open: usize, close: &str| rest[open..].find(close).map(|n| open + n + close.len());
-        let skip = if rest.starts_with("<!--") {
-            after(4, "-->")
-        } else if rest
-            .as_bytes()
-            .get(..9)
-            .is_some_and(|s| s.eq_ignore_ascii_case(b"<![CDATA["))
-        {
-            after(9, "]]>")
-        } else if rest.starts_with("<!")
-            && rest.as_bytes().get(2).is_some_and(u8::is_ascii_alphabetic)
-        {
-            after(3, ">")
-        } else if rest.starts_with("<?") {
-            after(2, "?>")
-        } else if let Some(name) = ["script", "style", "pre", "textarea"]
-            .into_iter()
-            .find(|name| starts_tag(rest, name))
-        {
-            end_tag_end(rest, name)
-        } else {
-            Some(1)
+        let Some(after) = tag_end(text, name_at + name_len) else {
+            return false;
         };
-        let Some(skip) = skip else {
-            return true;
-        };
-        i += skip;
+        let before_close = text[..after - 1].trim_end_matches([' ', '\t', '\r']);
+        if i >= body && before_close.ends_with('\n') {
+            return false;
+        }
+        i = after;
     }
-    false
-}
-
-/// The byte after the first end tag of that name (any case) in `s`.
-fn end_tag_end(s: &str, name: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let (at, _) = s.match_indices("</").find(|&(at, _)| {
-        let end = at + 2 + name.len();
-        bytes
-            .get(at + 2..end)
-            .is_some_and(|n| n.eq_ignore_ascii_case(name.as_bytes()))
-            && bytes
-                .get(end)
-                .is_some_and(|&c| c.is_ascii_whitespace() || matches!(c, b'>' | b'/'))
-    })?;
-    Some(at + s[at..].find('>')? + 1)
+    true
 }
 
 /// The content of one HTML block, without the markers of the containers around it, and where each
@@ -430,17 +422,18 @@ impl HtmlText {
         self.text.push_str(piece);
     }
 
-    /// For a block that opens with `<details>`: what follows its opening tags (and summaries), and
-    /// where the byte at `at` of the parsed text stands in that. `None` for any other block, for
-    /// tags that cannot be read for certain, and when `at` is within the tags themselves.
-    fn after_details_tags(&self, at: usize) -> Option<(String, usize)> {
-        let rest = details_body_start(&self.text)?;
+    /// For a block that opens with `<details>`: where what follows its opening tags (and
+    /// summaries) begins, and where the byte at `at` of the parsed text stands in that. `None` for
+    /// any other block, for tags that cannot be read for certain, and when `at` is within the tags
+    /// themselves.
+    fn after_details_tags(&self, at: usize) -> Option<(usize, usize)> {
+        let body = details_body_start(&self.text)?;
         let &(here, from, _) = self
             .pieces
             .iter()
             .find(|&&(_, from, len)| (from..from + len).contains(&at))?;
-        let inside = (here + (at - from)).checked_sub(rest)?;
-        Some((self.text.get(rest..)?.to_string(), inside))
+        let inside = (here + (at - from)).checked_sub(body)?;
+        Some((body, inside))
     }
 }
 
@@ -456,12 +449,14 @@ fn details_body_start(block: &str) -> Option<usize> {
             end = open_tag_end(block, next, "details")?;
         } else if starts_tag(&block[next..], "summary") {
             let inner = open_tag_end(block, next, "summary")?;
-            let close = inner + block[inner..].to_ascii_lowercase().find("</summary>")?;
-            // A comment or raw element opened in the summary could run on past its closing tag.
-            if block[inner..close].contains("<!") || raw_region_open(&block[inner..close], &[]) {
-                return None;
-            }
-            end = close + "</summary>".len();
+            // Reads only as far as the closer, so that many summaries stay linear.
+            let (close, _) = block[inner..].match_indices("</").find(|&(i, _)| {
+                block
+                    .as_bytes()
+                    .get(inner + i + 2..inner + i + 10)
+                    .is_some_and(|name| name.eq_ignore_ascii_case(b"summary>"))
+            })?;
+            end = inner + close + "</summary>".len();
         } else {
             return Some(end);
         }
@@ -480,35 +475,47 @@ fn starts_tag(s: &str, name: &str) -> bool {
             .is_none_or(|&c| c.is_ascii_whitespace() || matches!(c, b'>' | b'/'))
 }
 
-/// The byte after the `>` of the opening tag `name` at `from`. A `>` inside a quoted attribute
-/// value does not end the tag. `None` when there is no such tag or it is not plainly well formed.
+/// The byte after the `>` of the opening tag `name` at `from`. `None` when there is no such tag or
+/// it is not plainly well formed.
 fn open_tag_end(block: &str, from: usize, name: &str) -> Option<usize> {
     if !starts_tag(block.get(from..)?, name) {
         return None;
     }
-    let mut quote = None;
-    // The last byte outside quotes that was not whitespace: a quote may only open a value.
-    let mut last = 0u8;
-    for (i, &c) in block
-        .as_bytes()
-        .iter()
-        .enumerate()
-        .skip(from + 1 + name.len())
-    {
-        match quote {
-            Some(q) if c == q => {
-                quote = None;
-                last = 0;
-            }
-            Some(_) => {}
-            None => match c {
-                b'>' => return Some(i + 1),
-                b'"' | b'\'' if last == b'=' => quote = Some(c),
-                b'"' | b'\'' | b'<' => return None,
-                c if c.is_ascii_whitespace() => {}
-                c => last = c,
-            },
-        }
+    tag_end(block, from + 1 + name.len())
+}
+
+/// The byte after the `>` that ends a tag whose name ends at `from`, splitting attributes as a
+/// browser does: a quote opens a value only right after `name=`, and a `>` inside it does not end
+/// the tag. `None` for a quote or `<` anywhere else, or no end.
+fn tag_end(text: &str, from: usize) -> Option<usize> {
+    #[derive(Clone, Copy)]
+    enum Part {
+        Gap,
+        Name,
+        AfterName,
+        Equals,
+        Unquoted,
+        Quoted(u8),
+    }
+    let mut part = Part::Gap;
+    for (i, &c) in text.as_bytes().iter().enumerate().skip(from) {
+        let space = c.is_ascii_whitespace();
+        part = match (part, c) {
+            (Part::Quoted(q), c) if c == q => Part::Gap,
+            (Part::Quoted(q), _) => Part::Quoted(q),
+            (_, b'>') => return Some(i + 1),
+            (Part::Equals, b'"' | b'\'') => Part::Quoted(c),
+            (_, b'"' | b'\'' | b'<') => return None,
+            (Part::Equals, _) if space => Part::Equals,
+            (Part::Equals, _) => Part::Unquoted,
+            (Part::Unquoted, _) if space => Part::Gap,
+            (Part::Unquoted, _) => Part::Unquoted,
+            (Part::Name | Part::AfterName, b'=') => Part::Equals,
+            (Part::Name | Part::AfterName, _) if space => Part::AfterName,
+            (Part::Gap, _) if space => Part::Gap,
+            (_, b'/') => Part::Gap,
+            _ => Part::Name,
+        };
     }
     None
 }
