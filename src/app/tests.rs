@@ -24299,7 +24299,7 @@ fn md_task_toggle_never_writes_into_front_matter_closed_past_the_cap() {
 
 /// Bodies whose box stands on a line a pre-pass invented (the tail of a `<br>`, the footnote
 /// section): (name, body, that line as the renderer gets it). The truncation notice is not one of
-/// them: it is part of the text the pre-passes are given, and the whole-file check never adds it.
+/// them: it is part of the text the pre-passes are given, and the file on disk does not have it.
 const TASK_INVENTED_LINES: &[(&str, &str, &str)] = &[
     ("br", "Body<br>  - [ ] generated\n", "  - [ ] generated"),
     (
@@ -24476,21 +24476,11 @@ fn md_task_toggle_writes_the_real_box_beside_invented_lines() {
     assert_eq!(checked, (2 * 3 + 3) * 3 * 2);
 }
 
-/// The whole-file check holds its boxes to the same rule as the screen's: the line must read in the
-/// file, up to the state character, as the renderer got it.
+/// A box is traced to the file only where the line reads there, up to the state character, as the
+/// renderer got it.
 #[test]
-fn md_task_toggle_check_of_the_whole_file_compares_the_bytes_on_disk() {
-    let (_dir, root) = task_tmp("konoma_task_whole_bytes");
-    let f = root.join("doc.md");
-    // The empty tag pair is rewritten away, so the renderer gets `- [ ] a` for this line.
-    let src = "<sup></sup>- [ ] a\n";
-    std::fs::write(&f, src).unwrap();
-    let app = open_reparse_doc(&root, task_states_config());
-    assert_eq!(task_items(&app).len(), 1, "premise: a box is drawn");
-    // Byte 3 of the line on disk is not in a checkbox; neither is it the same as the drawn text.
-    assert!(!app.whole_file_has_task(&f, src, 99, (0, 3, ' ')));
-
-    // Even with a checkbox at that byte on disk, different bytes before it refuse.
+fn md_task_toggle_compares_the_bytes_on_disk() {
+    // A checkbox stands at that byte on disk, but different bytes before it refuse.
     let drawn = super::md_tasks::DrawnText {
         pre_src: "- [ ] a",
         pre_origin: &[Some(0)],
@@ -24512,9 +24502,10 @@ fn task_cap_filler(prefix: &str, past_bytes: bool) -> String {
     }
 }
 
-/// A box shown by the capped preview is written only if the whole file has it too. Each shape comes
-/// as a pair: with the closing line of a metadata block past the cap (the box is metadata: nothing is
-/// written) and without it (exactly the state character changes).
+/// A box shown by the capped preview is written only if the file's own bytes hold it. Each shape
+/// comes as a pair: with the closing line of a metadata block past the cap (the box is metadata:
+/// nothing is written) and without it (exactly the state character changes). Inside a quote the
+/// parser reads those `---`/`...` lines as no metadata block, so an alert's box is written both ways.
 #[test]
 fn md_task_toggle_follows_the_whole_file_when_the_cap_changes_the_parse() {
     let (_dir, root) = task_tmp("konoma_task_whole_pair");
@@ -24600,7 +24591,7 @@ fn md_task_toggle_follows_the_whole_file_when_the_cap_changes_the_parse() {
                         app.flash = None;
                         app.md_toggle_focused_task();
                         let after = std::fs::read_to_string(&f).unwrap();
-                        if closed && name != "pluses" {
+                        if closed && name != "pluses" && !name.starts_with("alert body") {
                             assert!(after == src, "written: {case}");
                             assert_eq!(
                                 app.flash.as_deref(),
@@ -24698,43 +24689,6 @@ fn md_task_toggle_of_a_capped_file_matches_the_same_document_shown_whole() {
     assert!(refused >= 5, "only {refused} refusals");
 }
 
-/// The check draws the whole file as the screen does, `<details>` the reader opened included, and
-/// leaves the screen's state and the pictures alone.
-#[test]
-fn md_task_toggle_check_of_the_whole_file_keeps_details_and_pictures() {
-    let (_dir, root) = task_tmp("konoma_task_whole_state");
-    let f = root.join("doc.md");
-    let src = format!(
-        "<details>\n<summary>s</summary>\n\n- [ ] inside\n\n</details>\n\n{}\n```mermaid\ngraph TD; A-->B\n```\n\n$$x^2$$\n\n![r](https://example.invalid/a.png)\n\n<details open>\n<summary>t</summary>\n\nlate\n\n</details>\n",
-        "pad\n".repeat(5200)
-    );
-    std::fs::write(&f, &src).unwrap();
-    let mut app = open_reparse_doc(&root, task_states_config());
-    app.picker = Some(ratatui_image::picker::Picker::halfblocks());
-    assert!(task_items(&app).is_empty(), "premise: closed");
-    app.toggle_details(0);
-    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 60)).unwrap();
-    term.draw(|fr| crate::ui::render(fr, &mut app)).unwrap();
-    let items = task_items(&app);
-    assert_eq!(items.len(), 1, "opened by the reader");
-
-    let states = crate::preview::markdown::current_details_states();
-    let pictures = app.md_images.cache.len();
-    let flash = app.flash.clone();
-    let at = src.lines().position(|l| l == "- [ ] inside").unwrap();
-    assert!(app.whole_file_has_task(&f, &src, 99, (at, 3, ' ')));
-    assert!(!app.whole_file_has_task(&f, &src, 99, (at, 3, 'x')));
-    assert!(!app.whole_file_has_task(&f, &src, 99, (at + 1, 3, ' ')));
-    assert_eq!(crate::preview::markdown::current_details_states(), states);
-    assert_eq!(app.md_images.cache.len(), pictures);
-    assert_eq!(app.flash, flash);
-    assert!(app.md_scope_refusals.borrow().is_empty());
-
-    app.tab.focused_item = Some(items[0]);
-    app.md_toggle_focused_task();
-    assert!(std::fs::read_to_string(&f).unwrap() == src.replacen("[ ]", "[x]", 1));
-}
-
 /// Below front matter, boxes stay writable, in a file longer than either cap too.
 #[test]
 fn md_task_toggle_below_front_matter_of_a_capped_file_writes() {
@@ -24754,4 +24708,297 @@ fn md_task_toggle_below_front_matter_of_a_capped_file_writes() {
         }
     }
     assert_eq!(checked, 3 * 3 * 2);
+}
+
+/// Opens `template` (`[{c}]` marks a box expected to be written) and toggles each checkbox on
+/// screen in turn, from the same file. `expected` names, per box on screen, the mark its toggle
+/// changes; `None` means the file keeps every byte and the reader is told. Returns the toggles made.
+fn check_task_toggles(
+    root: &std::path::Path,
+    template: &str,
+    front_matter: bool,
+    expected: &[Option<usize>],
+) -> usize {
+    let f = root.join("doc.md");
+    let (src, marks) = parse_task_template(template);
+    for (nth, &want) in expected.iter().enumerate() {
+        let mut cfg = task_states_config();
+        cfg.ui.md_frontmatter = front_matter;
+        std::fs::write(&f, &src).unwrap();
+        let mut app = open_reparse_doc(root, cfg);
+        let items = task_items(&app);
+        let head: String = template.chars().take(200).collect();
+        assert_eq!(items.len(), expected.len(), "boxes on screen: {head:?}");
+        app.tab.focused_item = Some(items[nth]);
+        app.flash = None;
+        app.md_toggle_focused_task();
+        let after = std::fs::read_to_string(&f).unwrap();
+        let mut bytes = src.clone().into_bytes();
+        if let Some(mark) = want {
+            let at = marks[mark];
+            bytes[at] = match bytes[at] {
+                b' ' => b'x',
+                b'x' => b'/',
+                _ => b' ',
+            };
+        }
+        assert!(after.as_bytes() == bytes, "box {nth} of {head:?}");
+        let flash = want
+            .is_none()
+            .then(|| crate::i18n::tr(app.lang, crate::i18n::Msg::TaskFileChanged));
+        assert_eq!(app.flash.as_deref(), flash, "box {nth} of {head:?}");
+    }
+    expected.len()
+}
+
+/// A pre-pass or a body extraction can make text that is inert in the file (a comment, an HTML
+/// block, an indented continuation line) look like a checkbox. That one is never written, and the
+/// real box beside it still is.
+#[test]
+fn md_task_toggle_leaves_text_a_pre_pass_turned_into_a_box() {
+    let (_dir, root) = task_tmp("konoma_task_inert");
+    // The inert box comes first on screen, the real one second.
+    let shapes = [
+        // Inline HTML removed from a comment leaves its closing marker.
+        "<!--\n--<sup></sup>>\n- [ ] hidden\n-->\n\n- [{ }] real\n",
+        "<!--\n--<sup></sup>>\n-\t[/] hidden\n-->\n\n-\t[{/}] real\n",
+        "<!--\n-<sub></sub>->\n- [ ] hidden\n-->\n\n- [{ }] real\n",
+        // The same inside a raw HTML block, and inside the body of a `<details>`.
+        "<pre>\n</pre<sup></sup>>\n- [ ] hidden\n</pre>\n\n- [{ }] real\n",
+        "<details open>\n<!--\n--<sup></sup>>\n- [ ] hidden\n-->\n</details>\n\n- [{ }] real\n",
+        "<details open>\n<pre>\n</pre<sup></sup>>\n- [ ] hidden\n</pre>\n</details>\n\n- [{ }] real\n",
+        // Comments around the summary of a `<details>`.
+        "<details open><summary>s</summary><!--\n- [ ] hidden\n-->\n</details>\n\n- [{ }] real\n",
+        "<details open><summary>s<!--</summary>\n- [ ] hidden\n-->\n</details>\n\n- [{ }] real\n",
+        "<details open><summary>s<!--\n- [ ] hidden\n-->\n</details>\n\n- [{ }] real\n",
+        // The alert body loses the indentation of a line that has no `>`.
+        "> [!NOTE]\n    -\t[/] lazy text\n\n-\t[{/}] real\n",
+        "> [!NOTE]\n    -\t[ ] lazy\n\n- [{ }] real\n",
+        "> [!NOTE]\n> text\n    - [ ] lazy\n\n- [{ }] real\n",
+        // Removed inline HTML brings an indented line to the front.
+        "<sup></sup>- [ ] a\n\n- [{ }] real\n",
+    ];
+    let mut checked = 0usize;
+    for lf in shapes {
+        for template in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            checked += check_task_toggles(&root, &template, true, &[None, Some(0)]);
+        }
+    }
+    let last = "> [!NOTE]\n> -\t[{ }] real\n\n> [!TIP]\n    - [ ] lazy\n";
+    checked += check_task_toggles(&root, last, true, &[Some(0), None]);
+    assert_eq!(checked, 13 * 2 * 2 + 2);
+}
+
+/// The body of a `<details>` written without blank lines is raw HTML in the file and Markdown on
+/// screen: its boxes are written. A summary holding `<!` is refused, as a comment opened there
+/// could run past it.
+#[test]
+fn md_task_toggle_writes_boxes_of_a_details_without_blank_lines() {
+    let (_dir, root) = task_tmp("konoma_task_details");
+    let shapes = [
+        "<details open>\n- [{ }] a\n</details>\n",
+        "<details open>\n<summary>s</summary>- [{ }] a\n</details>\n",
+        "<details open><summary>s</summary>\n- [{ }] a\n</details>\n",
+        "<details open><summary>s</summary>- [ ] not a box\n- [{ }] b\n</details>\n",
+        // A `>` in a quoted attribute value does not end the tag.
+        "<details title=\"><!--\" open>\n- [{ }] a\n</details>\n",
+        "<DETAILS OPEN>\n<SUMMARY>s</SUMMARY>\n- [{ }] a\n</DETAILS>\n",
+        "- <details open>\n  <summary>s</summary>\n  - [{/}] a\n  </details>\n",
+        "- x\n\n  <details open>\n  - [{x}] a\n  </details>\n",
+        "  <details open>\n  - [{ }] a\n  </details>\n",
+        "<details open>\n  [ ]: x\n- [{ }] a\n</details>\n",
+        // The HTML block ends at the blank line, so the comment never opens around the box.
+        "<details open><summary>s</summary><!--\n</details>\n\n- [{ }] h\n-->\n",
+    ];
+    let mut checked = 0usize;
+    for lf in shapes {
+        for template in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            checked += check_task_toggles(&root, &template, true, &[Some(0)]);
+        }
+    }
+    let commented = "<details open><summary>a<!-- c --></summary>\n- [ ] a\n</details>\n";
+    checked += check_task_toggles(&root, commented, true, &[None]);
+    assert_eq!(checked, 11 * 2 + 1);
+}
+
+/// Shapes the preview does not draw as boxes today, asked of the check itself.
+#[test]
+fn md_task_source_check_reads_details_openings_only() {
+    let has_box = |src: &str| {
+        let bracket = src.rfind("[ ]").unwrap();
+        let line = src[..bracket].matches('\n').count();
+        let off = bracket - src[..bracket].rfind('\n').map_or(0, |i| i + 1) + 1;
+        super::md_tasks::source_has_task_box(src, true, (line, off, ' '))
+    };
+    let item = "- [ ] a\n";
+    let nested = |levels: usize| format!("{}{item}", "<details>\ntext\n".repeat(levels));
+    for src in [
+        "<details>\n<details>\n- [ ] a\n</details>\n</details>\n".to_string(),
+        "<details><details>\n- [ ] a\n</details></details>\n".to_string(),
+        "<details>\n<summary>o</summary>\n<details>\n<summary>i</summary>\n- [ ] a\n".to_string(),
+        "> <details>\n> <summary>s</summary>\n> - [ ] a\n> </details>\n".to_string(),
+        "> - <details>\r\n>   - [ ] a\r\n>   </details>\r\n".to_string(),
+        // Openings in a row are passed over together, however many.
+        format!("{}{item}", "<details>\n".repeat(70)),
+        nested(64),
+    ] {
+        assert!(has_box(&src), "{src:?}");
+    }
+    for src in [
+        "<div>\n- [ ] a\n</div>\n".to_string(),
+        "<detailsx>\n- [ ] a\n".to_string(),
+        "<details x\n- [ ] a\n".to_string(),
+        "<details title=\">\n- [ ] a\n\">\n</details>\n".to_string(),
+        "<!--\n<details>\n- [ ] a\n-->\n".to_string(),
+        "<details>\n<!--\n- [ ] a\n-->\n".to_string(),
+        "<details>\n    - [ ] a\n".to_string(),
+        "<details>\ntext - [ ] a\n".to_string(),
+        "<details>\n- `[ ]` a\n".to_string(),
+        nested(65),
+    ] {
+        assert!(!has_box(&src), "{src:?}");
+    }
+}
+
+/// Five or more columns after the bullet make the item's content indented code, not a box.
+#[test]
+fn md_task_source_check_refuses_indented_code_in_an_item() {
+    let has_box = |src: &str| {
+        let bracket = src.rfind("[ ]").unwrap();
+        let line = src[..bracket].matches('\n').count();
+        let off = bracket - src[..bracket].rfind('\n').map_or(0, |i| i + 1) + 1;
+        super::md_tasks::source_has_task_box(src, true, (line, off, ' '))
+    };
+    for lf in [
+        "-     [ ] x\n",
+        "-\t\t[ ] x\n",
+        "-  \t\t[ ] x\n",
+        "  -\t\t[ ] x\n",
+        "  - \t[ ] x\n",
+        "*      [ ] x\n",
+        "> -     [ ] x\n",
+        "> -\t\t[ ] x\n",
+        "- a\n  -     [ ] x\n",
+        "- a\n\n  -\t\t[ ] x\n",
+        "<details>\n-     [ ] x\n</details>\n",
+        "<details>\n-\t\t[ ] x\n</details>\n",
+    ] {
+        for src in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            assert!(!has_box(&src), "{src:?}");
+        }
+    }
+    // Four columns are still a box.
+    for src in ["-    [ ] x\n", "-\t[ ] x\n", "- \t[ ] x\n", "  -\t[ ] x\n"] {
+        assert!(has_box(src), "{src:?}");
+    }
+}
+
+/// In a `<details>` without blank lines the file is raw HTML, while the re-reading lets a list
+/// interrupt a paragraph: a box after a comment or raw element left open there is not written.
+#[test]
+fn md_task_source_check_refuses_boxes_in_open_raw_regions() {
+    let has_box = |src: &str| {
+        let bracket = src.rfind("[ ]").unwrap();
+        let line = src[..bracket].matches('\n').count();
+        let off = bracket - src[..bracket].rfind('\n').map_or(0, |i| i + 1) + 1;
+        super::md_tasks::source_has_task_box(src, true, (line, off, ' '))
+    };
+    let mut checked = 0usize;
+    let mut check = |lf: &str, want: bool| {
+        for src in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            assert_eq!(has_box(&src), want, "{src:?}");
+            checked += 1;
+        }
+    };
+    for (open, close) in [
+        ("<!--", "-->"),
+        ("<![CDATA[", "]]>"),
+        ("<![cdata[", "]]>"),
+        ("<!DOCTYPE", ">"),
+        ("<!x", ">"),
+        ("<?php", "?>"),
+        ("<script>", "</script>"),
+        ("<style type=a>", "</STYLE >"),
+        ("<PRE>", "</pre>"),
+        ("<textarea\t>", "</TextArea>"),
+    ] {
+        check(
+            &format!("<details>\ntext {open}\n- [ ] a\n{close}\n</details>\n"),
+            false,
+        );
+        check(
+            &format!("<details>\ntext {open} c {close}\n- [ ] a\n</details>\n"),
+            true,
+        );
+        // The same inside a quote.
+        check(
+            &format!("> <details>\n> text {open}\n> - [ ] a\n> {close}\n"),
+            false,
+        );
+        check(
+            &format!("> <details>\n> text {open}\n> {close}\n> - [ ] a\n"),
+            true,
+        );
+        // Opened in the outer body, with the box in a nested `<details>`.
+        check(
+            &format!("<details>\ntext {open}\n<details>\n- [ ] a\n{close}\n"),
+            false,
+        );
+        check(
+            &format!("<details>\ntext {open} {close}\n<details>\n- [ ] a\n"),
+            true,
+        );
+    }
+    for lf in [
+        // Closed once, opened again.
+        "<details>\ntext <!-- a --> <!--\n- [ ] a\n",
+        // Another element's end tag, or an unfinished one, closes nothing.
+        "<details>\ntext <pre> </prex> </script>\n- [ ] a\n",
+        "<details>\ntext <pre> </pre\n- [ ] a\n>\n",
+        // `>` alone does not close an instruction.
+        "<details>\ntext <?php a>\n- [ ] a\n",
+        // A code span closed before the opener does not cover it.
+        "<details>\ntext `a` <!--\n- [ ] a\n",
+        "<details><summary><pre></summary>\n- [ ] a\n",
+    ] {
+        check(lf, false);
+    }
+    for lf in [
+        "<details>\n`<!--` and `<pre>`\n- [ ] a\n</details>\n",
+        "<details>\n```\n<!--\n<script>\n```\n- [ ] a\n</details>\n",
+        "<details>\ntext\n~~~\n<![CDATA[\n~~~\n- [ ] a\n</details>\n",
+        "<details>\n<details>\n`<textarea>`\n- [ ] a\n",
+        "<details>\ntext <preview> <styles>\n- [ ] a\n",
+        "<details>\n`<!DOCTYPE` and `<?php`\n- [ ] a\n",
+        "<details>\n```\n<!DOCTYPE\n<?php\n```\n- [ ] a\n",
+        "<details>\ntext <! a, <!1 and < ?\n- [ ] a\n",
+        "<details><summary><pre>s</pre></summary>\n- [ ] a\n",
+        // Outside a `<details>` the parser's reading stands.
+        "text <!--\n- [ ] a\n-->\n",
+    ] {
+        check(lf, true);
+    }
+    assert_eq!(checked, (10 * 6 + 6 + 10) * 2);
+}
+
+/// The front matter the preview strips is longer than what the parser reads as a metadata block (a
+/// blank line follows the opening `---`). Closed past the display cap, its list is drawn as body.
+#[test]
+fn md_task_toggle_refuses_front_matter_the_parser_reads_as_body() {
+    let (_dir, root) = task_tmp("konoma_task_fm_parser");
+    let template = format!("---\n\n- [{{ }}] key\n\n{}---\n", "pad\n".repeat(5200));
+    check_task_toggles(&root, &template, true, &[None]);
+    check_task_toggles(&root, &template, false, &[Some(0)]);
+}
+
+/// Nesting far past the display cap costs the check no stack.
+#[test]
+fn md_task_toggle_survives_deep_nesting_past_the_cap() {
+    let (_dir, root) = task_tmp("konoma_task_deep");
+    let template = format!(
+        "- [{{ }}] first\n\n{}\n{}x\n",
+        "pad\n".repeat(5200),
+        "> ".repeat(30000)
+    );
+    check_task_toggles(&root, &template, true, &[Some(0)]);
 }

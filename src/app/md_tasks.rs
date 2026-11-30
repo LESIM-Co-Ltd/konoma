@@ -6,6 +6,7 @@
 use super::md_render::front_matter_lines;
 use super::*;
 use crate::preview::markdown::{is_task_space, is_task_state, normalize_task_state};
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
 impl App {
     /// Space/Enter on a focused checkbox: cycle its state to the next entry of the document's `task_states` option
@@ -33,10 +34,9 @@ impl App {
     ///      to be byte-identical up to and including the state char, which both proves the byte offset
     ///      transfers verbatim and catches an external edit since the render, and to hold a checkbox
     ///      there (`is_checkbox_state`) — steps 1 to 3 are `DrawnText::write_target`;
-    ///   4. require the **whole** file, drawn the same way as the screen but without the display cap,
-    ///      to have a checkbox that the same steps lead to exactly that line, byte and state
-    ///      (`whole_file_has_task`). The screen shows only a prefix of a long file, which can parse
-    ///      differently from the whole.
+    ///   4. require the file's own bytes, all of them, to have a task box there as pulldown-cmark
+    ///      reads them (`source_has_task_box`). Nothing the renderer does to the text before parsing
+    ///      it is applied here, and neither is the display cap.
     ///
     /// Anything that cannot be matched refuses (principle #3) — refusing costs the reader one
     /// keypress, writing to the wrong line costs them their file.
@@ -98,7 +98,7 @@ impl App {
         };
         let matched = drawn
             .write_target(byte_off, &disk, &states)
-            .filter(|&at| self.whole_file_has_task(&path, &full_src, cache.render_width, at));
+            .filter(|&at| source_has_task_box(&full_src, opts.front_matter, at));
         let Some((line_no, state_off, cur)) = matched else {
             self.flash = Some(crate::i18n::tr(self.lang, crate::i18n::Msg::TaskFileChanged).into());
             self.reload_preview();
@@ -143,39 +143,6 @@ impl App {
         // Redraw (discard md_cache). Since the item count is unchanged, focus stays on the same checkbox.
         self.reload_preview();
     }
-
-    /// Whether the whole of `full_src` draws a checkbox whose state character `state` is at byte
-    /// `off` of file line `line_no`. The text is prepared and drawn as the screen's is (line
-    /// endings, options, `<details>` state, width), only without the display cap and its notice,
-    /// and each of its boxes is traced to the file by the same rule as the screen's
-    /// (`DrawnText::write_target`). Nothing is kept: no picture is requested and the renderer's
-    /// `<details>` state is put back.
-    pub(super) fn whole_file_has_task(
-        &self,
-        path: &Path,
-        full_src: &str,
-        width: u16,
-        at: (usize, usize, char),
-    ) -> bool {
-        let text = full_src.lines().collect::<Vec<_>>().join("\n");
-        let opts = self.doc_options();
-        let body_line_offset = front_matter_lines(&text, opts.front_matter);
-        let details = crate::preview::markdown::current_details_states();
-        let refusals = Default::default();
-        let drawn = self.with_picture_slots(path, width, &refusals, |slots| {
-            self.render_as_shown(&text, width, self.decorated_code_style(), slots)
-        });
-        crate::preview::markdown::set_details_open(details);
-        let disk: Vec<&str> = full_src.split('\n').collect();
-        let whole = DrawnText {
-            pre_src: &drawn.pre_src,
-            pre_origin: &drawn.pre_origin,
-            body_line_offset,
-        };
-        drawn.extras.tasks.iter().any(|&(c, byte)| {
-            c == at.2 && whole.write_target(byte, &disk, &opts.task_states) == Some(at)
-        })
-    }
 }
 
 /// What a render pass says about the text it parsed, as far as tracing a checkbox to the file goes.
@@ -192,7 +159,7 @@ impl DrawnText<'_> {
     /// Where in the file the checkbox whose state character is at `byte` of `pre_src` would be
     /// written: (file line, byte in that line, state). `None` when it has no such place: a line a
     /// pre-pass invented has no origin, the line on disk differs up to the state character, or no
-    /// checkbox is there. The screen and the whole-file check both ask this, so they cannot differ.
+    /// checkbox is there.
     pub(super) fn write_target(
         &self,
         byte: usize,
@@ -238,4 +205,310 @@ fn is_checkbox_state(line: &str, off: usize, states: &[char]) -> bool {
         && rest.next() == Some(']')
         && rest.next().is_none_or(|c| c == '\r' || is_task_space(c))
         && is_task_state(state, states)
+}
+
+/// How many `<details>` blocks written without blank lines, one inside another, are followed.
+const MAX_DETAILS_DEPTH: usize = 64;
+
+/// Whether the file's own text has a task box whose state character is at byte `off` of line
+/// `line_no`: not in the front matter, and its `[` is the first thing a bullet item holds, as
+/// pulldown-cmark reads the bytes with the preview's parser options. The one exception is the body
+/// of a `<details>` written without blank lines, which is raw HTML in the file and which the
+/// preview reads as Markdown: what follows the opening tags is read again by the same rule, and a
+/// box after a comment or other raw region left open there (`raw_region_open`) is refused.
+/// Works from the event stream alone (no tree, no recursion), so nesting depth costs no stack.
+pub(super) fn source_has_task_box(
+    src: &str,
+    front_matter: bool,
+    (line_no, off, _): (usize, usize, char),
+) -> bool {
+    if line_no < front_matter_lines(src, front_matter) {
+        return false;
+    }
+    let line_start: usize = src.split('\n').take(line_no).map(|l| l.len() + 1).sum();
+    let Some(mut at) = (line_start + off).checked_sub(1) else {
+        return false;
+    };
+    let mut text = std::borrow::Cow::Borrowed(src);
+    // The file itself, then one more reading per `<details>` level.
+    for level in 0..=MAX_DETAILS_DEPTH {
+        let block = match read_at(&text, at, level > 0) {
+            ReadAt::TaskBox => return true,
+            ReadAt::Other => return false,
+            ReadAt::Html(block) => block,
+        };
+        let Some((rest, inside)) = block.after_details_tags(at) else {
+            return false;
+        };
+        text = std::borrow::Cow::Owned(rest);
+        at = inside;
+    }
+    false
+}
+
+/// What one parse of a text says about the `[` at a byte of it.
+enum ReadAt {
+    /// The first content of a bullet item.
+    TaskBox,
+    /// Inside a block of raw HTML.
+    Html(HtmlText),
+    Other,
+}
+
+/// With `in_details` (a re-reading of a `<details>` body), a raw region left open before the byte,
+/// or before the nested HTML block that holds it, makes the answer `Other`.
+fn read_at(text: &str, at: usize, in_details: bool) -> ReadAt {
+    let mut item = false;
+    let mut html: Option<HtmlText> = None;
+    let mut html_start = at;
+    // Where the Markdown reading has code, in order: tags named there open nothing.
+    let mut code = Vec::new();
+    let options = konoma_markdown_core::model::parse_options();
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+        if let Some(block) = html.as_mut() {
+            match event {
+                Event::Html(piece) | Event::Text(piece) => block.push(text, &piece, range),
+                Event::End(TagEnd::HtmlBlock) => break,
+                _ => {}
+            }
+            continue;
+        }
+        // Events come in the order they start: nothing from here on can hold the byte.
+        if range.start > at {
+            break;
+        }
+        let covers = range.contains(&at);
+        if matches!(event, Event::Code(_) | Event::Start(Tag::CodeBlock(_))) {
+            code.push(range.clone());
+        }
+        match event {
+            Event::Start(Tag::Item) => item |= bracket_opens_item(text, range.start, at),
+            Event::Start(Tag::HtmlBlock) if covers => {
+                html = Some(HtmlText::default());
+                html_start = range.start;
+            }
+            Event::Start(Tag::CodeBlock(_) | Tag::MetadataBlock(_))
+            | Event::Code(_)
+            | Event::Html(_)
+            | Event::InlineHtml(_)
+                if covers =>
+            {
+                return ReadAt::Other;
+            }
+            _ => {}
+        }
+    }
+    // What a nested block holds is checked when that block is read.
+    if in_details
+        && text
+            .get(..html_start)
+            .is_none_or(|before| raw_region_open(before, &code))
+    {
+        return ReadAt::Other;
+    }
+    match html {
+        Some(block) => ReadAt::Html(block),
+        None if item => ReadAt::TaskBox,
+        None => ReadAt::Other,
+    }
+}
+
+/// Whether the item whose range starts at `start` has a bullet followed, after spaces and tabs
+/// only, by the `[` at byte `at`. The range can begin before the bullet (indentation, a blank
+/// line, the `>` of a quote).
+fn bracket_opens_item(text: &str, start: usize, at: usize) -> bool {
+    let Some(from) = text.get(start..) else {
+        return false;
+    };
+    let marker = from.trim_start_matches([' ', '\t', '\r', '\n', '>']);
+    let Some(after) = marker.strip_prefix(['-', '*', '+']) else {
+        return false;
+    };
+    let content = after.trim_start_matches([' ', '\t']);
+    content.len() < after.len()
+        && content.starts_with('[')
+        && text.len() - content.len() == at
+        && !tabs_to_indented_code(text, text.len() - after.len(), at)
+}
+
+/// Whether the whitespace from `from` to `to`, after a bullet, holds a tab and spans five columns
+/// or more (tab stops of four, counted from the line's start). That is indented code in the item,
+/// but pulldown-cmark reports a task marker there for some of these.
+fn tabs_to_indented_code(text: &str, from: usize, to: usize) -> bool {
+    let (Some(head), Some(gap)) = (text.get(..from), text.get(from..to)) else {
+        return true;
+    };
+    let column = |start: usize, s: &str| {
+        s.chars().fold(
+            start,
+            |c, ch| if ch == '\t' { c / 4 * 4 + 4 } else { c + 1 },
+        )
+    };
+    let marker_end = column(0, &head[head.rfind('\n').map_or(0, |i| i + 1)..]);
+    gap.contains('\t') && column(marker_end, gap) - marker_end >= 5
+}
+
+/// Whether `text` leaves open a region where Markdown signs mean nothing: a comment, a CDATA
+/// section, a declaration (`<!` and a letter), a `<?` instruction, or a `<script>`, `<style>`,
+/// `<pre>` or `<textarea>` element. Nothing opens inside the `code` ranges (sorted by start); a
+/// region once open is closed wherever its closer stands. One pass: each search for a closer
+/// resumes the scan behind it.
+fn raw_region_open(text: &str, code: &[std::ops::Range<usize>]) -> bool {
+    let mut code = code.iter().peekable();
+    let mut i = 0;
+    while let Some(found) = text.get(i..).and_then(|rest| rest.find('<')) {
+        i += found;
+        while code.next_if(|r| r.end <= i).is_some() {}
+        if let Some(r) = code.peek().filter(|r| r.start <= i) {
+            i = r.end;
+            continue;
+        }
+        let rest = &text[i..];
+        let after =
+            |open: usize, close: &str| rest[open..].find(close).map(|n| open + n + close.len());
+        let skip = if rest.starts_with("<!--") {
+            after(4, "-->")
+        } else if rest
+            .as_bytes()
+            .get(..9)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"<![CDATA["))
+        {
+            after(9, "]]>")
+        } else if rest.starts_with("<!")
+            && rest.as_bytes().get(2).is_some_and(u8::is_ascii_alphabetic)
+        {
+            after(3, ">")
+        } else if rest.starts_with("<?") {
+            after(2, "?>")
+        } else if let Some(name) = ["script", "style", "pre", "textarea"]
+            .into_iter()
+            .find(|name| starts_tag(rest, name))
+        {
+            end_tag_end(rest, name)
+        } else {
+            Some(1)
+        };
+        let Some(skip) = skip else {
+            return true;
+        };
+        i += skip;
+    }
+    false
+}
+
+/// The byte after the first end tag of that name (any case) in `s`.
+fn end_tag_end(s: &str, name: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let (at, _) = s.match_indices("</").find(|&(at, _)| {
+        let end = at + 2 + name.len();
+        bytes
+            .get(at + 2..end)
+            .is_some_and(|n| n.eq_ignore_ascii_case(name.as_bytes()))
+            && bytes
+                .get(end)
+                .is_some_and(|&c| c.is_ascii_whitespace() || matches!(c, b'>' | b'/'))
+    })?;
+    Some(at + s[at..].find('>')? + 1)
+}
+
+/// The content of one HTML block, without the markers of the containers around it, and where each
+/// of its pieces stands in the text it was read from.
+#[derive(Default)]
+struct HtmlText {
+    text: String,
+    /// `(start in `text`, start in the parsed text, length)`.
+    pieces: Vec<(usize, usize, usize)>,
+}
+
+impl HtmlText {
+    fn push(&mut self, source: &str, piece: &str, range: std::ops::Range<usize>) {
+        // A piece the parser made up (what is left of a split tab) stands nowhere.
+        if source.get(range.clone()) == Some(piece) {
+            self.pieces
+                .push((self.text.len(), range.start, piece.len()));
+        }
+        self.text.push_str(piece);
+    }
+
+    /// For a block that opens with `<details>`: what follows its opening tags (and summaries), and
+    /// where the byte at `at` of the parsed text stands in that. `None` for any other block, for
+    /// tags that cannot be read for certain, and when `at` is within the tags themselves.
+    fn after_details_tags(&self, at: usize) -> Option<(String, usize)> {
+        let rest = details_body_start(&self.text)?;
+        let &(here, from, _) = self
+            .pieces
+            .iter()
+            .find(|&&(_, from, len)| (from..from + len).contains(&at))?;
+        let inside = (here + (at - from)).checked_sub(rest)?;
+        Some((self.text.get(rest..)?.to_string(), inside))
+    }
+}
+
+/// Where the body begins in a block that starts with `<details …>`: after that tag and any further
+/// `<details …>` tags and `<summary>…</summary>` elements that follow it with only whitespace in
+/// between.
+fn details_body_start(block: &str) -> Option<usize> {
+    let skip_space = |from: usize| block.len() - block[from..].trim_start().len();
+    let mut end = open_tag_end(block, skip_space(0), "details")?;
+    loop {
+        let next = skip_space(end);
+        if starts_tag(&block[next..], "details") {
+            end = open_tag_end(block, next, "details")?;
+        } else if starts_tag(&block[next..], "summary") {
+            let inner = open_tag_end(block, next, "summary")?;
+            let close = inner + block[inner..].to_ascii_lowercase().find("</summary>")?;
+            // A comment or raw element opened in the summary could run on past its closing tag.
+            if block[inner..close].contains("<!") || raw_region_open(&block[inner..close], &[]) {
+                return None;
+            }
+            end = close + "</summary>".len();
+        } else {
+            return Some(end);
+        }
+    }
+}
+
+/// Whether `s` starts with an opening tag of that name (any case).
+fn starts_tag(s: &str, name: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.first() == Some(&b'<')
+        && bytes
+            .get(1..=name.len())
+            .is_some_and(|n| n.eq_ignore_ascii_case(name.as_bytes()))
+        && bytes
+            .get(name.len() + 1)
+            .is_none_or(|&c| c.is_ascii_whitespace() || matches!(c, b'>' | b'/'))
+}
+
+/// The byte after the `>` of the opening tag `name` at `from`. A `>` inside a quoted attribute
+/// value does not end the tag. `None` when there is no such tag or it is not plainly well formed.
+fn open_tag_end(block: &str, from: usize, name: &str) -> Option<usize> {
+    if !starts_tag(block.get(from..)?, name) {
+        return None;
+    }
+    let mut quote = None;
+    // The last byte outside quotes that was not whitespace: a quote may only open a value.
+    let mut last = 0u8;
+    for (i, &c) in block
+        .as_bytes()
+        .iter()
+        .enumerate()
+        .skip(from + 1 + name.len())
+    {
+        match quote {
+            Some(q) if c == q => {
+                quote = None;
+                last = 0;
+            }
+            Some(_) => {}
+            None => match c {
+                b'>' => return Some(i + 1),
+                b'"' | b'\'' if last == b'=' => quote = Some(c),
+                b'"' | b'\'' | b'<' => return None,
+                c if c.is_ascii_whitespace() => {}
+                c => last = c,
+            },
+        }
+    }
+    None
 }

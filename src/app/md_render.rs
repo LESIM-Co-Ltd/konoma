@@ -376,7 +376,6 @@ impl App {
             pre_src: decorated.pre_src,
             pre_origin: decorated.pre_origin,
             body_line_offset: decorated.body_line_offset,
-            render_width,
             preview_gutter_marks,
             diff_marks,
             source: cache_source,
@@ -432,7 +431,6 @@ impl App {
             pre_src: String::new(),
             pre_origin: crate::preview::markdown::identity_origin(""),
             body_line_offset: 0,
-            render_width: width,
             preview_gutter_marks: Vec::new(),
             diff_marks: Vec::new(),
             source: MdCacheSource::Diff,
@@ -677,63 +675,8 @@ impl App {
         source: &DecoratedSource<'_>,
         align: &GutterAlign<'_>,
     ) -> DecoratedMarkdown {
-        let code = self.decorated_code_style();
-        self.with_picture_slots(path, width, &self.md_scope_refusals, |slots| match source {
-            DecoratedSource::File => self.build_decorated_file(path, width, code, slots),
-            DecoratedSource::Diff { old_pre, new_pre } => {
-                let fallback_ops;
-                let fallback_input;
-                let input = match align {
-                    GutterAlign::Diff(input) => input,
-                    // Preserve the old fallback if the caller has no landed alignment.
-                    _ => {
-                        let (old, new, ops) =
-                            crate::preview::markdown::diff_align(old_pre, new_pre);
-                        fallback_ops = ops;
-                        fallback_input = RenderedDiffInput {
-                            old_pre,
-                            new_pre,
-                            old,
-                            new,
-                            ops: &fallback_ops,
-                        };
-                        &fallback_input
-                    }
-                };
-                let body = render_diff_document(
-                    input,
-                    &self.doc_options(),
-                    &konoma_plugin::document_render::RenderSettings {
-                        width,
-                        code,
-                        code_theme: &self.cfg.ui.theme.code_theme,
-                        icons: self.cfg.ui.icons,
-                        mermaid_caption: tr(self.lang, crate::i18n::Msg::MermaidCaption),
-                        details_open: &self.details_open,
-                    },
-                    slots,
-                );
-                DecoratedMarkdown {
-                    lines: body.lines,
-                    images: body.images,
-                    remote_urls: body.remote_urls,
-                    mermaid_fences: body.mermaid_fences,
-                    math_exprs: body.math_exprs,
-                    src_lines: body.src_lines,
-                    pre_src: body.pre_src,
-                    pre_origin: Vec::new(),
-                    body_line_offset: 0,
-                    extras: crate::preview::markdown::MdRenderExtras::default(),
-                    diff_marks: body.diff_marks,
-                }
-            }
-        })
-    }
-
-    /// The code block style of the decorated view.
-    pub(super) fn decorated_code_style(&self) -> crate::preview::markdown::CodeStyle {
         let theme = &self.cfg.ui.theme;
-        konoma_widgets::colors::code_style(
+        let code = konoma_widgets::colors::code_style(
             (
                 &theme.code_bg,
                 &theme.code_label_align,
@@ -741,19 +684,7 @@ impl App {
             ),
             self.cfg.ui.tab_width,
             self.cfg.ui.wrap,
-        )
-    }
-
-    /// Calls `f` with the picture answers the decorated view of `path` is drawn with at `width`.
-    /// They only read the picture cache (nothing is fetched or rendered here); a file refused by
-    /// the read scope is recorded in `refusals`.
-    pub(super) fn with_picture_slots<R>(
-        &self,
-        path: &Path,
-        width: u16,
-        refusals: &std::cell::RefCell<Vec<String>>,
-        f: impl FnOnce(&konoma_plugin::document_render::PictureSlots<'_>) -> R,
-    ) -> R {
+        );
         // Decide how to render each image URL. A local file or a cached remote fetch resolves to
         // a path → Inline (with its display size in cells). An uncached remote URL is Loading
         // (a fetch is kicked off separately, in `ensure_md_cache`) unless it has already failed.
@@ -809,7 +740,7 @@ impl App {
             math_on,
             plugin_id: &plugin_id,
             refused: &refused,
-            refusals,
+            refusals: &self.md_scope_refusals,
             message: &message,
             other: &office_slot,
         };
@@ -817,51 +748,90 @@ impl App {
         let mermaid_slot = |code: &str| lookup.mermaid(code);
         let math_slot = |latex: &str, display: bool| lookup.math(latex, display);
 
-        f(&konoma_plugin::document_render::PictureSlots {
-            image: &slot_of,
-            mermaid: &mermaid_slot,
-            math: &math_slot,
-            mermaid_on,
-            math_on,
-            remote_on: font.is_some(),
-        })
-    }
-
-    /// `src` drawn the way the open document is: the one shared renderer (also the standalone
-    /// app's), with the options the document's plugin returned and the tab's `<details>` state.
-    /// Sets the renderer's thread-local `<details>` state.
-    pub(super) fn render_as_shown(
-        &self,
-        src: &str,
-        width: u16,
-        code: crate::preview::markdown::CodeStyle,
-        slots: &konoma_plugin::document_render::PictureSlots<'_>,
-    ) -> konoma_plugin::document_render::RenderedDocument {
-        konoma_plugin::document_render::render_document(
-            src,
-            &self.doc_options(),
-            &konoma_plugin::document_render::RenderSettings {
+        match source {
+            DecoratedSource::File => self.build_decorated_file(
+                path,
                 width,
                 code,
-                code_theme: &self.cfg.ui.theme.code_theme,
-                icons: self.cfg.ui.icons,
-                mermaid_caption: tr(self.lang, crate::i18n::Msg::MermaidCaption),
-                details_open: &self.details_open,
-            },
-            slots,
-        )
+                &slot_of,
+                mermaid_on,
+                &mermaid_slot,
+                math_on,
+                &math_slot,
+            ),
+            DecoratedSource::Diff { old_pre, new_pre } => {
+                let fallback_ops;
+                let fallback_input;
+                let input = match align {
+                    GutterAlign::Diff(input) => input,
+                    // Preserve the old fallback if the caller has no landed alignment.
+                    _ => {
+                        let (old, new, ops) =
+                            crate::preview::markdown::diff_align(old_pre, new_pre);
+                        fallback_ops = ops;
+                        fallback_input = RenderedDiffInput {
+                            old_pre,
+                            new_pre,
+                            old,
+                            new,
+                            ops: &fallback_ops,
+                        };
+                        &fallback_input
+                    }
+                };
+                let body = render_diff_document(
+                    input,
+                    &self.doc_options(),
+                    &konoma_plugin::document_render::RenderSettings {
+                        width,
+                        code,
+                        code_theme: &theme.code_theme,
+                        icons: self.cfg.ui.icons,
+                        mermaid_caption: tr(self.lang, crate::i18n::Msg::MermaidCaption),
+                        details_open: &self.details_open,
+                    },
+                    &konoma_plugin::document_render::PictureSlots {
+                        image: &slot_of,
+                        mermaid: &mermaid_slot,
+                        math: &math_slot,
+                        mermaid_on,
+                        math_on,
+                        remote_on: font.is_some(),
+                    },
+                );
+                DecoratedMarkdown {
+                    lines: body.lines,
+                    images: body.images,
+                    remote_urls: body.remote_urls,
+                    mermaid_fences: body.mermaid_fences,
+                    math_exprs: body.math_exprs,
+                    src_lines: body.src_lines,
+                    pre_src: body.pre_src,
+                    pre_origin: Vec::new(),
+                    body_line_offset: 0,
+                    extras: crate::preview::markdown::MdRenderExtras::default(),
+                    diff_marks: body.diff_marks,
+                }
+            }
+        }
     }
 
     /// `DecoratedSource::File`'s own body — reads `path` from disk and dispatches on
     /// `self.tab.preview_kind` (Markdown/Mermaid/Code/other), exactly as `build_decorated` always
-    /// did before the `Rendered` presentation started sharing this function. `code`/`slots` are
-    /// `build_decorated`'s own shared setup, threaded straight through (never re-derived here).
+    /// did before the `Rendered` presentation started sharing this function. `code`/`slot_of`/
+    /// `mermaid_on`/`mermaid_slot`/`math_on`/`math_slot` are `build_decorated`'s own shared setup,
+    /// threaded straight through (never re-derived here) — see that function's own doc comment.
+    #[allow(clippy::too_many_arguments)]
     fn build_decorated_file(
         &self,
         path: &Path,
         width: u16,
         code: crate::preview::markdown::CodeStyle,
-        slots: &konoma_plugin::document_render::PictureSlots<'_>,
+        slot_of: &dyn Fn(&str, Option<u16>) -> crate::preview::markdown::ImageSlot,
+        mermaid_on: bool,
+        mermaid_slot: &dyn Fn(&str) -> crate::preview::markdown::MermaidSlot,
+        math_on: bool,
+        math_slot: &dyn Fn(&str, bool) -> crate::preview::markdown::MathSlot,
     ) -> DecoratedMarkdown {
         // A Markdown file, a Word document and a presentation draw the text their plugin handed
         // over (a Word document: the Markdown it was converted to, never the .docx on disk).
@@ -896,9 +866,31 @@ impl App {
         let src_lines = src.lines().count();
         match &self.tab.preview_kind {
             Some(_) if is_doc => {
-                // The same road the checkbox toggle takes to check the whole file.
-                let body_line_offset = front_matter_lines(&src, self.doc_options().front_matter);
-                let r = self.render_as_shown(&src, width, code, slots);
+                let theme = &self.cfg.ui.theme;
+                // How the document is drawn: the options its plugin returned with it. The one
+                // shared renderer (also the standalone app's) does the preprocessing and drawing.
+                let opts = self.doc_options();
+                let body_line_offset = front_matter_lines(&src, opts.front_matter);
+                let r = konoma_plugin::document_render::render_document(
+                    &src,
+                    &opts,
+                    &konoma_plugin::document_render::RenderSettings {
+                        width,
+                        code,
+                        code_theme: &theme.code_theme,
+                        icons: self.cfg.ui.icons,
+                        mermaid_caption: tr(self.lang, crate::i18n::Msg::MermaidCaption),
+                        details_open: &self.details_open,
+                    },
+                    &konoma_plugin::document_render::PictureSlots {
+                        image: slot_of,
+                        mermaid: mermaid_slot,
+                        math: math_slot,
+                        mermaid_on,
+                        math_on,
+                        remote_on: self.picker.is_some(),
+                    },
+                );
                 DecoratedMarkdown {
                     lines: r.lines,
                     images: r.images,

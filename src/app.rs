@@ -1681,8 +1681,6 @@ struct MdCache {
     pre_origin: crate::preview::markdown::LineOrigin,
     /// Lines of front matter taken off above the body `pre_origin` counts, in the text drawn.
     body_line_offset: usize,
-    /// The width the document was drawn at (`width` less the change gutter).
-    render_width: u16,
     /// Change-gutter marks for an **ordinary** decorated Markdown preview against its committed
     /// state (`docs/FEATURE-MD-RENDERED-DIFF.md` §3 — the same presentation the diff's own
     /// `preview` representation shows, but reached by opening the file normally rather than
