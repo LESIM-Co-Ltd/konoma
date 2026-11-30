@@ -23535,3 +23535,207 @@ fn md_task_toggle_refuses_a_position_that_is_not_a_checkbox() {
     }
     assert_eq!(tried, src.len() - 1);
 }
+
+fn task_states_config() -> Config {
+    let mut cfg = Config::default();
+    cfg.ui.md_task_states = [" ", "x", "/"].map(String::from).to_vec();
+    cfg
+}
+
+fn task_items(app: &App) -> Vec<usize> {
+    app.md_items
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| matches!(it.kind, MdItemKind::Task { .. }))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Opens `src` as `root/doc.md`, toggles its `nth` checkbox and returns the file afterwards,
+/// together with the number of checkboxes on screen.
+fn toggle_nth_task(root: &std::path::Path, src: &str, nth: usize) -> (String, usize) {
+    let f = root.join("doc.md");
+    std::fs::write(&f, src).unwrap();
+    let mut app = open_reparse_doc(root, task_states_config());
+    let items = task_items(&app);
+    if let Some(&item) = items.get(nth) {
+        app.tab.focused_item = Some(item);
+        app.md_toggle_focused_task();
+    }
+    (std::fs::read_to_string(&f).unwrap(), items.len())
+}
+
+fn task_tmp(name: &str) -> (crate::test_support::TmpDir, std::path::PathBuf) {
+    let dir = unique_tmp(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.canonicalize().unwrap();
+    (dir, root)
+}
+
+#[test]
+fn md_task_toggle_below_front_matter_ignores_trailing_blank_lines() {
+    let (_dir, root) = task_tmp("konoma_task_fm_blank");
+    let src = "---\ntitle: t\n---\n\n- [ ] task\nABCD\n\n\n";
+    let (after, boxes) = toggle_nth_task(&root, src, 0);
+    assert_eq!(boxes, 1);
+    assert_eq!(after, src.replace("[ ]", "[x]"));
+}
+
+#[test]
+fn md_task_toggle_skips_a_state_that_is_drawn_as_a_reference_link() {
+    let (_dir, root) = task_tmp("konoma_task_refdef");
+    let src = "- [/] link\n- [ ] visible\n\n[/]: /url\n";
+    let (after, boxes) = toggle_nth_task(&root, src, 0);
+    assert_eq!(boxes, 1);
+    assert_eq!(after, src.replace("[ ]", "[x]"));
+}
+
+#[test]
+fn md_task_toggle_accepts_tabs_in_and_before_the_brackets() {
+    let (_dir, root) = task_tmp("konoma_task_tab");
+    for (src, expected) in [
+        ("- [\t] tab\n", "- [x] tab\n"),
+        ("-\t[/] custom\n", "-\t[ ] custom\n"),
+        ("-\t[ ] gfm\n", "-\t[x] gfm\n"),
+        ("- [/]\r\n", "- [ ]\r\n"),
+    ] {
+        let (after, boxes) = toggle_nth_task(&root, src, 0);
+        assert_eq!(boxes, 1, "{src:?}");
+        assert_eq!(after, expected, "{src:?}");
+    }
+}
+
+#[test]
+fn md_task_toggle_refuses_a_box_that_only_the_display_cap_made() {
+    let (_dir, root) = task_tmp("konoma_task_cap");
+    let src = format!("<!--{}-->\n\n- [x]word", "a".repeat(1_048_562));
+    let (after, _) = toggle_nth_task(&root, &src, 0);
+    assert!(after == src, "tail: {:?}", &after[after.len() - 20..]);
+}
+
+/// The display cap falling at every byte of the last lines: whatever is on screen, a toggle either
+/// leaves the file alone or changes the one state character of a line that is a task on disk.
+#[test]
+fn md_task_toggle_at_every_cut_of_the_display_cap() {
+    let (_dir, root) = task_tmp("konoma_task_cuts");
+    let cap = konoma_widgets::text::MAX_BYTES;
+    let (mut toggled, mut checked) = (0usize, 0usize);
+    for (tail, is_task) in [
+        ("- [x]word", false),
+        ("- [ ] 日本 done", true),
+        ("- [/]日", false),
+        ("> - [x]word", false),
+        ("-\t[ ]\ttab", true),
+    ] {
+        let bracket = tail.find('[').unwrap();
+        for cut in 0..=tail.len() {
+            // `<!--` + filler + `-->\n\n` is `filler + 9` bytes.
+            let src = format!("<!--{}-->\n\n{tail}", "a".repeat(cap - cut - 9));
+            let (after, _) = toggle_nth_task(&root, &src, 0);
+            checked += 1;
+            if after == src {
+                continue;
+            }
+            let at = src.len() - tail.len() + bracket + 1;
+            assert!(is_task, "{tail:?} cut {cut} was written");
+            assert!(
+                after.len() == src.len()
+                    && after.as_bytes()[..at] == src.as_bytes()[..at]
+                    && after.as_bytes()[at + 1..] == src.as_bytes()[at + 1..],
+                "{tail:?} cut {cut}: more than the state changed"
+            );
+            toggled += 1;
+        }
+    }
+    assert!(checked >= 50, "only {checked} cuts");
+    assert!(toggled >= 10, "only {toggled} toggles");
+}
+
+/// Strips the `{c}` markers of a template: `[{c}]` is a checkbox that must be on screen, and the
+/// returned offsets are those of its state character. Brackets without braces must not be boxes.
+fn parse_task_template(template: &str) -> (String, Vec<usize>) {
+    let mut src = String::new();
+    let mut boxes = Vec::new();
+    let mut rest = template;
+    while let Some(i) = rest.find("[{") {
+        src.push_str(&rest[..i + 1]);
+        let mut chars = rest[i + 2..].chars();
+        let state = chars.next().unwrap();
+        boxes.push(src.len());
+        src.push(state);
+        rest = chars.as_str().strip_prefix('}').unwrap();
+    }
+    src.push_str(rest);
+    (src, boxes)
+}
+
+/// Documents combining front matter, trailing blank lines, line endings and containers: each box on
+/// screen is toggled in turn and the whole file compared.
+#[test]
+fn md_task_toggle_changes_one_state_char_across_document_shapes() {
+    let (_dir, root) = task_tmp("konoma_task_shapes");
+    let bodies = [
+        "- [{ }] plain\n- [{x}] done\n* [{X}] big\n+ [{/}] custom\n",
+        "- [{ }] task\nABCD",
+        "- [/] link\n- [{ }] visible\n\n[/]: /url\n\ntext",
+        "- [{\t}] tab state\n-\t[{/}] tab gap\n-\t[{ }] gfm gap\n- [{ }]\ttab after\n- [{x}]",
+        "- [{ }] 日本語\n  - [{/}] 子の項目\n    - [{x}] 孫\n\n- [{ }] ゆるい",
+        "> - [{ }] quoted\n> - [{/}] 引用\n>\n> > - [{x}] twice",
+        "<details open>\n<summary>s</summary>\n- [{ }] packed\n- [{/}] 詰め\n</details>",
+        "> [!NOTE]\n> lead\n> - [{ }] alert\n> - [{/}] 注意",
+        "| [x] | [ ] |\n|---|---|\n| [/] | b |\n\n<table><tr><th>[x]</th><td>[ ]</td></tr></table>\n\n# [x]\n\n### [ ]\n\n- [{ }] below a table",
+        "- [ ]: not a task\n1. [ ] ordered\n-     [/] code\n- [/]word\n- [{ }] last[^n]\n\n[^n]: note",
+    ];
+    let heads = [
+        "",
+        "---\ntitle: t\n---\n\n",
+        "---\n---\n",
+        "---\na: 1\nb: 2\n...\n",
+    ];
+    let mut failures = Vec::new();
+    let mut toggled = 0usize;
+    for body in bodies {
+        for head in heads {
+            // No final newline, then zero to three blank lines.
+            for newlines in 0..5 {
+                let lf = format!("{head}{body}{}", "\n".repeat(newlines));
+                for (eol, template) in [("LF", lf.clone()), ("CRLF", lf.replace('\n', "\r\n"))] {
+                    let (src, boxes) = parse_task_template(&template);
+                    for (nth, &at) in boxes.iter().enumerate() {
+                        let (after, shown) = toggle_nth_task(&root, &src, nth);
+                        if shown != boxes.len() {
+                            failures.push(format!(
+                                "{src:?} {eol}: {shown} boxes, expected {}",
+                                boxes.len()
+                            ));
+                            break;
+                        }
+                        let next = match src[at..].chars().next().unwrap() {
+                            ' ' | '\t' => "x",
+                            'x' | 'X' => "/",
+                            _ => " ",
+                        };
+                        let mut expected = src.clone();
+                        expected.replace_range(at..at + 1, next);
+                        toggled += 1;
+                        if after != expected {
+                            failures.push(format!("{src:?} {eol} box {nth} -> {after:?}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures
+            .iter()
+            .take(30)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(toggled > 900, "only {toggled} checkboxes were toggled");
+}

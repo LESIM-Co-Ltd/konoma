@@ -4,6 +4,7 @@
 //! target marker still matches what is on screen, so it cannot clobber a concurrent external edit.
 
 use super::*;
+use crate::preview::markdown::{is_task_space, is_task_state, normalize_task_state};
 
 impl App {
     /// Space/Enter on a focused checkbox: cycle its state to the next entry of the document's `task_states` option
@@ -27,9 +28,10 @@ impl App {
     ///   1. `state_at` → `(line, byte offset within that line)` in `pre_src` (`byte_to_line_offset`);
     ///   2. follow `pre_origin` back to the body line that line came from — a line a pre-pass invented
     ///      (the footnotes section, the tail of a `<br>` split) has no origin at all;
-    ///   3. require that body line, **read fresh from disk right now**, to be byte-identical up to
-    ///      and including the state char, which both proves the byte offset transfers verbatim and
-    ///      catches an external edit since the render.
+    ///   3. require the line of the file that would be rewritten, **read fresh from disk right now**,
+    ///      to be byte-identical up to and including the state char, which both proves the byte offset
+    ///      transfers verbatim and catches an external edit since the render;
+    ///   4. require that whole line to hold a checkbox there (`is_checkbox_state`).
     ///
     /// Anything that cannot be matched refuses (principle #3) — refusing costs the reader one
     /// keypress, writing to the wrong line costs them their file.
@@ -85,17 +87,20 @@ impl App {
         // against `full_src` keeps both safely consistent.
         let (capped_lines, _) = crate::preview::text::cap_lines(full_src.as_bytes());
         let capped = capped_lines.join("\n");
-        // The renderer also strips front matter from the body before drawing it (it isn't treated as
-        // a task). Strip it with the same rule and add the removed line count back onto the found
-        // line number as an offset (offset=0 if there's no front matter / the setting is OFF, so
-        // nothing is stripped).
+        // The renderer also strips front matter before drawing, so `pre_origin` counts lines from
+        // below it: add back how many lines were taken off the top (0 with no front matter / the
+        // setting OFF). Counted against the body's `split`, since the body keeps blank lines at its
+        // end that `lines` would not count.
         let (front_matter, body) = if opts.front_matter {
             crate::preview::markdown::strip_front_matter(&capped)
         } else {
-            (None, capped.clone())
+            (None, String::new())
         };
         let line_offset = if front_matter.is_some() {
-            capped.lines().count().saturating_sub(body.lines().count())
+            capped
+                .lines()
+                .count()
+                .saturating_sub(body.split('\n').count())
         } else {
             0
         };
@@ -113,8 +118,10 @@ impl App {
                 // up as a refusal here, not a write to the wrong byte.
                 let cur = on_screen.get(off..)?.chars().next()?;
                 let origin = cache.pre_origin.get(line).copied().flatten()?;
-                let body_lines: Vec<&str> = body.lines().collect();
-                let on_disk_line = body_lines.get(origin).copied()?;
+                // Everything below checks the very line that would be rewritten, whole: not the
+                // capped or front-matter-stripped text the renderer saw.
+                let line_no = origin + line_offset;
+                let on_disk_line = full_src.split('\n').nth(line_no)?;
                 // The write replaces exactly one character at `off`, so what has to hold is that the
                 // bytes up to and including it are the same in both texts — not that the whole line
                 // is. A pre-pass may legitimately rewrite the line's *tail* (`- [ ] a[^1]` is drawn as
@@ -127,11 +134,8 @@ impl App {
                 let (a, b) = (on_screen.get(..end)?, on_disk_line.get(..end)?);
                 // Matching prefixes only say the two texts agree there, not that a checkbox is
                 // there: a wrong position agrees with itself too.
-                (a == b && is_checkbox_state(on_disk_line, off, &states)).then_some((
-                    origin + line_offset,
-                    off,
-                    cur,
-                ))
+                (a == b && is_checkbox_state(on_disk_line, off, &states))
+                    .then_some((line_no, off, cur))
             });
         let Some((line_no, state_off, cur)) = matched else {
             self.flash = Some(crate::i18n::tr(self.lang, crate::i18n::Msg::TaskFileChanged).into());
@@ -146,7 +150,7 @@ impl App {
         let loc = &loc;
         let next = match states
             .iter()
-            .position(|s| norm_state(*s) == norm_state(cur))
+            .position(|s| normalize_task_state(*s) == normalize_task_state(cur))
         {
             Some(i) => states[(i + 1) % states.len()],
             None => states[0], // normalize an out-of-array state to the first entry
@@ -175,8 +179,8 @@ impl App {
     }
 }
 
-/// Whether the character at byte `off` of `line` is a task state between its brackets. Nothing else
-/// may ever be overwritten.
+/// Whether the character at byte `off` of the whole line on disk is a task state between its
+/// brackets, with the `]` ending the marker. Nothing else may ever be overwritten.
 fn is_checkbox_state(line: &str, off: usize, states: &[char]) -> bool {
     let (Some(before), Some(rest)) = (line.get(..off), line.get(off..)) else {
         return false;
@@ -187,14 +191,6 @@ fn is_checkbox_state(line: &str, off: usize, states: &[char]) -> bool {
     };
     before.ends_with('[')
         && rest.next() == Some(']')
-        && (matches!(state, ' ' | 'x' | 'X') || states.contains(&state))
-}
-
-/// `X` and `x` are the same checked state (GFM treats them identically).
-fn norm_state(c: char) -> char {
-    if c == 'X' {
-        'x'
-    } else {
-        c
-    }
+        && rest.next().is_none_or(|c| c == '\r' || is_task_space(c))
+        && is_task_state(state, states)
 }

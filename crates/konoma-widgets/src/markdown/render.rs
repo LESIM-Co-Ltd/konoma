@@ -174,7 +174,7 @@ use super::{
     render_html_block, render_mermaid_block, render_table_cells, scan_inline_math, scan_math_spans,
     task_prefix_state, task_row_tag, AlertKindColor, BlockAligns, CellAttrs, CellImage, CellSeg,
     CodeStyle, ColAlign, ImagePlacement, ImageSlot, KonomaStyles, MathPart, MathSlot, MermaidSlot,
-    SourceRun, TableCells,
+    SourceRun, TableCells, TaskMark,
 };
 
 /// What `render_doc` produced: the decorated lines (same shape `render_markdown_with_images`
@@ -679,13 +679,13 @@ pub fn render_doc_aligned(
         let block_row_end = w.lines.len() + w.heading_rule_shift;
         block_rows.push(block_row_start..block_row_end);
     }
-    let lines = decorate_headings_and_extras(w.lines, width, icons, tasks);
+    let lines = decorate_headings_and_extras(w.lines, width, icons, tasks, &mut w.task_marks);
     RenderOut {
         lines,
         images: w.images,
         unsupported,
         code_blocks: w.code_blocks,
-        tasks: w.task_marks,
+        tasks: recorded_positions(w.task_marks),
         block_rows,
     }
 }
@@ -846,14 +846,14 @@ pub fn render_doc_diff(
             }
         }
     }
-    let lines = decorate_headings_and_extras(w.lines, width, icons, tasks);
+    let lines = decorate_headings_and_extras(w.lines, width, icons, tasks, &mut w.task_marks);
     DiffRenderOut {
         out: RenderOut {
             lines,
             images: w.images,
             unsupported: Vec::new(),
             code_blocks: w.code_blocks,
-            tasks: w.task_marks,
+            tasks: recorded_positions(w.task_marks),
             // A diff render has no use for per-block row bookkeeping of its own: `marks`, above,
             // already carries the row extent of every *changed* block (the only ones the `rendered`
             // presentation needs), and this function's own `Equal` arm draws straight from
@@ -1078,7 +1078,7 @@ struct Writer<'m> {
     /// from `Writer::tasks` (the `&'m [char]` of configured custom states `render_item` reads to
     /// *detect* one in the first place). Merged across `render_bar_prefixed_body`'s isolation boundary
     /// the same way `images`/`code_blocks` are.
-    task_marks: Vec<(char, usize)>,
+    task_marks: Vec<TaskMark>,
     after_math: bool,
     /// Whether the very last thing pushed onto `self.lines` was the end of a GitHub alert or
     /// `Details` block — `render_alert_from_model`/`render_details_from_model` are the *only* two
@@ -5478,10 +5478,19 @@ fn render_list(
 /// Records the checkbox just written on the current row: its source position, and the tag that lets
 /// `decorate_extras` draw it as one. The two only ever happen together.
 fn record_task(w: &mut Writer<'_>, state: char, state_at: usize) {
-    w.task_marks.push((state, state_at));
+    let index = w.task_marks.len();
+    w.task_marks.push(TaskMark {
+        state,
+        state_at,
+        drawn: false,
+    });
     if let Some(line) = w.lines.last_mut() {
-        line.spans.push(task_row_tag());
+        line.spans.push(task_row_tag(index));
     }
+}
+
+fn recorded_positions(marks: Vec<TaskMark>) -> Vec<(char, usize)> {
+    marks.into_iter().map(|m| (m.state, m.state_at)).collect()
 }
 
 /// Renders one list item into `w`, in place — the marker, then, where the item has one, the task
@@ -6133,8 +6142,13 @@ fn render_quote(w: &mut Writer<'_>, doc: &Doc<'_>, src: &str, children: &[Block]
     for child in children {
         render_block(child, &mut inner, doc, src, child_ctx);
     }
-    let decorated =
-        decorate_headings_and_extras(inner.lines, inner.width, inner.icons, inner.tasks);
+    let decorated = decorate_headings_and_extras(
+        inner.lines,
+        inner.width,
+        inner.icons,
+        inner.tasks,
+        &mut inner.task_marks,
+    );
     let prefix = Span::raw(">");
     let style = w.styles.blockquote();
     // Where `inner`'s own first line is about to land in `w`, and how far every one of its own
@@ -6596,8 +6610,8 @@ fn render_reparsed_body(w: &mut Writer<'_>, body: &ReparsedBody, bar: Span<'stat
     // The nested render only ever appends to `task_marks`, so its own entries are the tail.
     let marks_before = w.task_marks.len();
     render_bar_prefixed_body(w, &nested, &body.text, &nested.blocks, bar);
-    for (_, at) in &mut w.task_marks[marks_before..] {
-        *at = body.source_offset(*at);
+    for mark in &mut w.task_marks[marks_before..] {
+        mark.state_at = body.source_offset(mark.state_at);
     }
 }
 
@@ -6717,8 +6731,13 @@ fn render_bar_prefixed_body(
     for child in children {
         render_block(child, &mut inner, doc, src, body_ctx);
     }
-    let decorated =
-        decorate_headings_and_extras(inner.lines, inner.width, inner.icons, inner.tasks);
+    let decorated = decorate_headings_and_extras(
+        inner.lines,
+        inner.width,
+        inner.icons,
+        inner.tasks,
+        &mut inner.task_marks,
+    );
     // Read before the emit loop below moves `w.lines.len()` on — see `rebase_nested_images`.
     let base = w.lines.len() + w.heading_rule_shift;
     for line in decorated {

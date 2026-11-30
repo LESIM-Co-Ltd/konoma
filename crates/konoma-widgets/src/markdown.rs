@@ -1410,9 +1410,14 @@ fn decorate_headings_and_extras(
     width: u16,
     icons: bool,
     tasks: &[char],
+    marks: &mut Vec<TaskMark>,
 ) -> Vec<Line<'static>> {
     let lines = decorate_headings(lines, width);
-    decorate_extras(lines, width, icons, tasks)
+    let lines = decorate_extras(lines, width, icons, tasks, marks);
+    // A recorded position that did not become a box on screen (the row turned out to be a reference
+    // link, say) is dropped, so that the Nth box and the Nth position stay the same checkbox.
+    marks.retain(|m| m.drawn);
+    lines
 }
 
 /// Small post-passes over tui-markdown output: a thematic break (`---`/`***`/`___`) renders as a
@@ -1424,6 +1429,7 @@ fn decorate_extras(
     width: u16,
     icons: bool,
     tasks: &[char],
+    marks: &mut [TaskMark],
 ) -> Vec<Line<'static>> {
     lines
         .into_iter()
@@ -1437,32 +1443,46 @@ fn decorate_extras(
                     Style::new().fg(TABLE_BORDER_FG),
                 ));
             }
-            if !l.spans.iter().any(is_task_row_tag) {
+            let tagged: Vec<usize> = l.spans.iter().filter_map(task_row_tag_index).collect();
+            if tagged.is_empty() {
                 // Text that merely looks like a checkbox (raw HTML, an escaped or code-span
                 // bracket) has no source position behind it, so it stays text: a marker span here
                 // would be counted as the next recorded checkbox and write that one instead.
                 return l;
             }
             let mut l = l;
-            l.spans.retain(|s| !is_task_row_tag(s));
-            replace_task_checkbox(l, &joined, icons, tasks)
+            l.spans.retain(|s| task_row_tag_index(s).is_none());
+            replace_task_checkbox(l, &joined, icons, tasks, &tagged, marks)
         })
         .collect()
 }
 
+/// The source position of a checkbox, recorded while rendering.
+struct TaskMark {
+    state: char,
+    state_at: usize,
+    /// Set once the box is actually on screen; the others are discarded.
+    drawn: bool,
+}
+
 /// An invisible span the renderer puts on the row of every checkbox whose source position it
-/// recorded. `decorate_extras` turns only those rows into marker spans (and removes the tag), so the
-/// Nth marker on screen and the Nth recorded position are the same checkbox.
-fn task_row_tag() -> Span<'static> {
-    Span::styled("", task_row_tag_style())
+/// recorded, carrying the index of that record. `decorate_extras` turns only those rows into marker
+/// spans (and removes the tag).
+fn task_row_tag(index: usize) -> Span<'static> {
+    let [_, r, g, b] = (index as u32).to_be_bytes();
+    Span::styled("", task_row_tag_style().fg(Color::Rgb(r, g, b)))
 }
 
 fn task_row_tag_style() -> Style {
     Style::new().add_modifier(Modifier::HIDDEN | Modifier::RAPID_BLINK)
 }
 
-fn is_task_row_tag(span: &Span<'_>) -> bool {
-    span.content.is_empty() && span.style == task_row_tag_style()
+fn task_row_tag_index(span: &Span<'_>) -> Option<usize> {
+    let Some(Color::Rgb(r, g, b)) = span.style.fg else {
+        return None;
+    };
+    (span.content.is_empty() && span.style == task_row_tag_style().fg(Color::Rgb(r, g, b)))
+        .then(|| u32::from_be_bytes([0, r, g, b]) as usize)
 }
 
 /// Replace a leading task-list checkbox (`- [ ] ` / `- [x] ` / a configured custom state like `- [/] `)
@@ -1473,6 +1493,8 @@ fn replace_task_checkbox(
     joined: &str,
     icons: bool,
     tasks: &[char],
+    tagged: &[usize],
+    marks: &mut [TaskMark],
 ) -> Line<'static> {
     // The offset is only needed by the source scanners (write-back); here the marker is located by
     // searching the *rendered* text, which tui-markdown has already normalized to `- [x] `.
@@ -1483,6 +1505,15 @@ fn replace_task_checkbox(
     let Some(pos) = joined.find(&pat) else {
         return l;
     };
+    // A box is drawn only together with the record it stands for.
+    let Some(&index) = tagged.iter().find(|&&i| {
+        marks
+            .get(i)
+            .is_some_and(|m| normalize_task_state(m.state) == normalize_task_state(state))
+    }) else {
+        return l;
+    };
+    marks[index].drawn = true;
     // Fold the following half-width space into the marker span too (it's always there, since the
     // detection condition requires "] "). Focus's reversal then covers 2 cells — glyph + space —
     // so even a font that draws the Nerd Font glyph at full-width (2 cells), like HackGen NF, still
@@ -1546,7 +1577,10 @@ fn task_prefix_state(t: &str, tasks: &[char]) -> Option<(char, usize)> {
     // `*   [ ] x` (three spaces — a common style, e.g. zerocopy's agent docs) is the same checkbox
     // as `* [ ] x`. Five or more make the item's content *start with an indented code block*, where
     // `[ ]` is literal text and no checkbox is drawn.
-    let spaces = bytes[1..].iter().take_while(|&&c| c == b' ').count();
+    let spaces = bytes[1..]
+        .iter()
+        .take_while(|&&c| is_task_space(char::from(c)))
+        .count();
     if spaces == 0 || spaces > 4 {
         return None;
     }
@@ -1556,7 +1590,7 @@ fn task_prefix_state(t: &str, tasks: &[char]) -> Option<(char, usize)> {
     let closed = tail.strip_prefix(']').is_some_and(|after| {
         // A marker with no text after it (`- [x]` on its own line — seen in the wild in
         // line-clipping's README) is still drawn as a checkbox, so end-of-line closes it too.
-        after.is_empty() || after.starts_with([' ', '\t'])
+        after.is_empty() || after.starts_with(is_task_space)
     });
     if !closed {
         return None;
@@ -1564,8 +1598,25 @@ fn task_prefix_state(t: &str, tasks: &[char]) -> Option<(char, usize)> {
     is_task_state(c, tasks).then_some((c, 1 + spaces + 1))
 }
 
-fn is_task_state(c: char, tasks: &[char]) -> bool {
-    c == ' ' || c == 'x' || c == 'X' || tasks.contains(&c)
+/// The whitespace a task marker accepts after its bullet, between its brackets and after them: what
+/// pulldown-cmark accepts there (line endings excluded). The renderer and the write-back share it.
+pub fn is_task_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\x0b' | '\x0c')
+}
+
+/// The state a box shows for the state character in the source: whitespace is unchecked, and `X`
+/// and `x` are the same checked state (GFM treats them identically).
+pub fn normalize_task_state(c: char) -> char {
+    match c {
+        'X' => 'x',
+        c if is_task_space(c) => ' ',
+        c => c,
+    }
+}
+
+/// Whether `c` between brackets makes a checkbox, given the configured states.
+pub fn is_task_state(c: char, tasks: &[char]) -> bool {
+    matches!(normalize_task_state(c), ' ' | 'x') || tasks.contains(&c)
 }
 
 /// Display form of a task state. Standard states use Nerd Font checkbox icons when `ui.icons`
@@ -1573,11 +1624,11 @@ fn is_task_state(c: char, tasks: &[char]) -> bool {
 /// double-width, clipping the glyph and halving the focus highlight), ASCII brackets otherwise
 /// (no tofu). Custom states keep the bracket form (`[/]`) so glyph coverage is never an issue.
 fn task_marker_display(state: char, icons: bool) -> String {
-    match state {
+    match normalize_task_state(state) {
         ' ' if icons => crate::icons::task_icon(false).to_string(),
-        'x' | 'X' if icons => crate::icons::task_icon(true).to_string(),
+        'x' if icons => crate::icons::task_icon(true).to_string(),
         ' ' => "[ ]".into(),
-        'x' | 'X' => "[x]".into(),
+        'x' => "[x]".into(),
         c => format!("[{c}]"),
     }
 }
@@ -1585,8 +1636,13 @@ fn task_marker_display(state: char, icons: bool) -> String {
 /// Style used **only** for task markers — doubles as the sentinel by which the app recognizes
 /// them among rendered spans (same trick as the hidden link-target spans). BOLD distinguishes it
 /// from the plain-cyan code gutter, and `is_task_span` additionally checks the content form.
+/// Removing `HIDDEN`, which is never set there, changes nothing on screen but sets the style apart
+/// from other bold cyan text: a table header cell reading `[x]` must not count as a box.
 pub fn task_marker_style() -> Style {
-    Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+    Style::new()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD)
+        .remove_modifier(Modifier::HIDDEN)
 }
 
 /// Whether this span is a task marker produced by `replace_task_checkbox`.
@@ -10638,6 +10694,10 @@ mod task_scan_parity_tests {
         assert_eq!(task_prefix_state("-    [ ] a", &st), Some((' ', 6)));
         assert_eq!(task_prefix_state("- [x]", &st), Some(('x', 3)));
         assert_eq!(task_prefix_state("- [x]\t", &st), Some(('x', 3)));
+        // A tab (and the other whitespace pulldown-cmark accepts) works wherever a space does.
+        assert_eq!(task_prefix_state("-\t[ ] a", &st), Some((' ', 3)));
+        assert_eq!(task_prefix_state("- [\t] a", &st), Some(('\t', 3)));
+        assert_eq!(task_prefix_state("-\x0b[x]\x0ca", &st), Some(('x', 3)));
         // Five or more spaces: the content is an indented code block, not a marker.
         assert_eq!(task_prefix_state("-     [ ] a", &st), None);
         // No separating space at all, an ordered marker, and a non-state character are all rejected.
