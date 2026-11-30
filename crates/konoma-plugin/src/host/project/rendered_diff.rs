@@ -159,7 +159,9 @@ pub fn render_diff_document(
         slots.math_on,
         block_aligns(options),
     );
-    let (lines, _) = postprocess(lines, &mut images, options, settings.icons);
+    let (mut lines, _) = postprocess(lines, &mut images, options, settings.icons);
+    // A diff's checkboxes cannot be toggled, and the record numbers must not reach the terminal.
+    markdown::strip_task_records(&mut lines);
     let both = |collect: fn(&str) -> Vec<String>, enabled| {
         if enabled {
             let mut requests = collect(input.old_pre);

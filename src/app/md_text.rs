@@ -104,29 +104,20 @@ pub(super) fn build_md_items(
                 if let Some(state) =
                     crate::preview::markdown::task_span_state(span.content.as_ref())
                 {
-                    // Ordinal among task-checkbox sentinels seen so far — the same "ordinal from
-                    // count-so-far" pattern `fence_ords`'s own lookup below uses (see that arm's own
-                    // comment): `task_marks` is the model render pass's own record, in document
-                    // order, of the identical checkboxes this scan is finding by sentinel span, so
-                    // the Nth sentinel and `task_marks[N]` are the same checkbox by construction (one
-                    // render pass, not two independent derivations, and only a row that pass recorded
-                    // can become a sentinel — see `task_row_tag`) — and never absent for a document
-                    // the model renderer drew, which is every document
-                    // (`golden_items_match_the_live_app_across_the_corpus` pins that over the whole
-                    // corpus; a short record would leave `state_at` `None` and the toggle a no-op).
-                    let seen = items
-                        .iter()
-                        .filter(|it| matches!(it.kind, MdItemKind::Task { .. }))
-                        .count();
-                    let state_at = task_marks.get(seen).map(|&(_, off)| off);
+                    // The marker names its own record (`task_record`). Counting markers instead
+                    // would hand a box another box's position whenever a later pass dropped or
+                    // rebuilt one. Without a number the toggle is a no-op.
+                    let state_at = crate::preview::markdown::task_record(span)
+                        .and_then(|record| task_marks.get(record))
+                        .map(|&(_, off)| off);
                     items.push(MdItem {
                         line: li,
                         kind: MdItemKind::Task { state, state_at },
                     });
                 }
             } else if crate::preview::markdown::is_code_header_span(span) {
-                // Same "ordinal from count-so-far, matched against the render pass's own record"
-                // shape as the task arm above — see its own comment.
+                // The ordinal is the count of code blocks found so far, matched against the render
+                // pass's own record of copy targets.
                 let seen = items
                     .iter()
                     .filter(|it| matches!(it.kind, MdItemKind::CodeBlock { .. }))

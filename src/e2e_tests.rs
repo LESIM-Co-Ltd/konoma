@@ -14362,8 +14362,8 @@ fn e2e_task_toggle_works_inside_a_plain_blockquote() {
 /// always starts `"N. "`, a digit, never a bullet — see either's own doc comment). A document
 /// mixing an ordered task list *ahead of* an unordered one therefore recorded a "ghost" entry for
 /// every invisible ordered checkbox, shifting every later, real, on-screen checkbox's own ordinal
-/// down by one in `RenderOut::tasks` — `build_md_items`'s "Nth sentinel found on screen ==
-/// `task_marks[N]`" pairing (see that field's own doc comment) then handed the **visible**
+/// down by one in `RenderOut::tasks` — pairing markers with records by counting (since replaced:
+/// each marker now carries its record number) then handed the **visible**
 /// checkbox's own Tab-focus/`Space`-toggle the **invisible** ordered item's own byte offset
 /// instead: pressing `Space` on the one checkbox actually on screen silently edited a *different*
 /// line of the file. Found live on exactly this shape (2026-08), reproduced here byte-for-byte:

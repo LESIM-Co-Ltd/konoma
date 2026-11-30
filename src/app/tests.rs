@@ -16372,8 +16372,8 @@ fn md_code_block_copy_is_byte_exact_across_the_corpus() {
 /// ordered-item marker line always starts `"N. "`, a digit, never a bullet — see either's own doc
 /// comment). A document mixing an ordered task list *ahead of* an unordered one therefore recorded a
 /// "ghost" entry for every invisible ordered checkbox, shifting every later, real, on-screen
-/// checkbox's own ordinal down by one in `RenderOut::tasks` — `build_md_items`'s "Nth sentinel found
-/// on screen == `task_marks[N]`" pairing (see that field's own doc comment) then handed the
+/// checkbox's own ordinal down by one in `RenderOut::tasks` — pairing markers with records by
+/// counting (since replaced: each marker now carries its record number) then handed the
 /// **visible** checkbox's own Tab-focus/`Space`-toggle the **invisible** ordered item's own byte
 /// offset instead: pressing `Space` on the one checkbox actually on screen silently edited a
 /// *different* line of the file — the "toggle writes to the wrong line while the checkbox count
@@ -23738,4 +23738,246 @@ fn md_task_toggle_changes_one_state_char_across_document_shapes() {
             .join("\n")
     );
     assert!(toggled > 900, "only {toggled} checkboxes were toggled");
+}
+
+#[test]
+fn md_task_toggle_below_an_empty_link_label_writes_the_focused_box() {
+    let (_dir, root) = task_tmp("konoma_task_empty_label");
+    let src = "- [ ] [](/url)\n- [ ] second\n";
+    let (after, boxes) = toggle_nth_task(&root, src, 1);
+    assert_eq!(boxes, 2);
+    assert_eq!(after, "- [ ] [](/url)\n- [x] second\n");
+    let (after, _) = toggle_nth_task(&root, src, 0);
+    assert_eq!(after, "- [x] [](/url)\n- [ ] second\n");
+}
+
+/// A link that wrote no label takes nothing from what stands before it: the text and the box stay,
+/// the link shows its URL, and each link on screen opens its own target.
+#[test]
+fn md_empty_link_label_shows_the_url_and_takes_nothing_before_it() {
+    let (_dir, root) = task_tmp("konoma_empty_label");
+    let src = "see [](/one) and [two](/two)\n\n# head [](/three)\n\n- [ ] [](/four)\n\n> quoted [](/five)\n\n[a<br>](/six)\n\n[a  \n](/seven)\n";
+    std::fs::write(root.join("doc.md"), src).unwrap();
+    let mut app = open_reparse_doc(&root, Config::default());
+    let screen: String = app
+        .decorated_lines(100)
+        .iter()
+        .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+        .collect();
+    for kept in ["see ", "head ", "quoted "] {
+        assert!(screen.contains(kept), "{kept:?} in {screen:?}");
+    }
+    let links: Vec<String> = app
+        .md_items
+        .iter()
+        .filter_map(|it| match &it.kind {
+            MdItemKind::Link { target } => Some(target.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        links,
+        ["/one", "/two", "/three", "/four", "/five", "/six", "/seven"]
+    );
+    assert_eq!(task_items(&app).len(), 1);
+}
+
+/// Each marker names its own record, so a box that a later pass removed leaves the others pointing
+/// where they did; and the numbers never reach the lines that are drawn.
+#[test]
+fn md_task_items_follow_the_record_each_marker_carries() {
+    use crate::preview::markdown as md;
+    let src = "- [ ] one\n- [x] two\n\n> - [ ] three\n";
+    let (mut lines, _, extras) = md::render_markdown_with_images(
+        src,
+        60,
+        md::CodeStyle::default(),
+        "TwoDark",
+        false,
+        &[' ', 'x'],
+        &|_: &str, _: Option<u16>| md::ImageSlot::Unavailable,
+        &|_: &str| md::MermaidSlot::Text,
+        "mermaid",
+        true,
+        &|_: &str, _: bool| md::MathSlot::Raw,
+        false,
+    );
+    assert_eq!(extras.tasks.len(), 3);
+    let first = lines
+        .iter()
+        .position(|l| l.spans.iter().any(md::is_task_span))
+        .unwrap();
+    lines.remove(first);
+    let positions: Vec<Option<usize>> =
+        super::md_text::build_md_items(&lines, &[], &[], &[], &extras.tasks)
+            .into_iter()
+            .filter_map(|it| match it.kind {
+                MdItemKind::Task { state_at, .. } => Some(state_at),
+                _ => None,
+            })
+            .collect();
+    assert_eq!(
+        positions,
+        [Some(extras.tasks[1].1), Some(extras.tasks[2].1)]
+    );
+
+    let (_dir, root) = task_tmp("konoma_task_strip");
+    std::fs::write(root.join("doc.md"), src).unwrap();
+    let mut app = open_reparse_doc(&root, Config::default());
+    let drawn = app.decorated_lines(60);
+    let boxes: Vec<_> = drawn
+        .iter()
+        .flat_map(|l| l.spans.iter())
+        .filter(|s| md::is_task_span(s))
+        .collect();
+    assert_eq!(boxes.len(), 3);
+    assert!(boxes.iter().all(|s| s.style == md::task_marker_style()));
+}
+
+/// `[/]` is a link, not a box, wherever the definition and the text are: the file is left alone.
+#[test]
+fn md_task_state_defined_as_a_link_is_never_a_box_in_a_reparsed_body() {
+    let (_dir, root) = task_tmp("konoma_task_refdef_reparsed");
+    let bodies = [
+        "<details open>\n<summary>s</summary>\n- [/] link\n</details>\n",
+        "<details open>\n<summary>s</summary>\n<details open>\n<summary>t</summary>\n- [/] link\n</details>\n</details>\n",
+        "> [!NOTE]\n> - [/] link\n",
+        "> <details open>\n> <summary>s</summary>\n> - [/] link\n> </details>\n",
+        "> - [/] link\n",
+        "- [/] link\n",
+    ];
+    let mut checked = 0usize;
+    for body in bodies {
+        for src in [
+            format!("{body}\n[/]: /url\n"),
+            format!("[/]: /url\n\n{body}"),
+            format!("{body}\n> [/]: /url\n"),
+        ] {
+            let src = format!("{src}\n- [ ] real\n");
+            let (after, boxes) = toggle_nth_task(&root, &src, 0);
+            assert_eq!(boxes, 1, "{src:?}");
+            assert_eq!(after, src.replace("[ ] real", "[x] real"), "{src:?}");
+            // The cycle skips the state that would turn the box into a link.
+            let (after, _) = toggle_nth_task(&root, &after, 0);
+            assert_eq!(after, src, "{src:?}");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 18);
+}
+
+#[test]
+fn md_task_state_defined_past_the_display_cap_is_not_written() {
+    let (_dir, root) = task_tmp("konoma_task_refdef_cap");
+    let by_lines = format!("- [/] link\n\n{}[/]: /url\n", "\n".repeat(4998));
+    let by_bytes = format!(
+        "- [/] link\n\n<!--{}-->\n\n[/]: /url\n",
+        "a".repeat(konoma_widgets::text::MAX_BYTES)
+    );
+    for src in [by_lines, by_bytes] {
+        // The preview cannot see the definition, so it draws the box; the write reads it all.
+        let (after, boxes) = toggle_nth_task(&root, &src, 0);
+        assert_eq!(boxes, 1);
+        assert!(after == src, "written");
+    }
+}
+
+/// GFM's own states stay checkboxes whatever the document defines, and a definition matches its
+/// label regardless of case.
+#[test]
+fn md_task_gfm_states_win_over_link_definitions() {
+    let (_dir, root) = task_tmp("konoma_task_gfm_refdef");
+    for (state, next) in [(" ", "x"), ("x", "/"), ("X", "/")] {
+        let src = format!("- [{state}] task\n\n[x]: /url\n[X]: /url\n");
+        let (after, boxes) = toggle_nth_task(&root, &src, 0);
+        assert_eq!(boxes, 1, "{src:?}");
+        assert_eq!(
+            after,
+            src.replacen(&format!("[{state}]"), &format!("[{next}]"), 1),
+            "{src:?}"
+        );
+    }
+    assert_eq!(
+        crate::preview::markdown::task_states_in("[A]: /u\n", &[' ', 'x', 'a', 'b']),
+        [' ', 'x', 'b']
+    );
+}
+
+#[test]
+fn md_task_toggle_cycles_through_a_tab_state() {
+    let (_dir, root) = task_tmp("konoma_task_tab_state");
+    let f = root.join("doc.md");
+    let mut cfg = Config::default();
+    cfg.ui.md_task_states = [" ", "\t", "x"].map(String::from).to_vec();
+    std::fs::write(&f, "- [ ] task\n").unwrap();
+    for expected in [
+        "- [\t] task\n",
+        "- [x] task\n",
+        "- [ ] task\n",
+        "- [\t] task\n",
+    ] {
+        let mut app = open_reparse_doc(&root, cfg.clone());
+        app.tab.focused_item = Some(task_items(&app)[0]);
+        app.md_toggle_focused_task();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), expected);
+    }
+}
+
+/// The kind of document that made boxes and positions drift apart: after each box on screen is
+/// toggled, the file differs in that box's state character and nowhere else.
+#[test]
+fn md_task_toggle_changes_only_the_focused_box_among_links_and_containers() {
+    let (_dir, root) = task_tmp("konoma_task_type");
+    let bodies = [
+        "- [{ }] [](/url)\n- [{ }] second\n- [{x}] [](/a)[](/b)\n- [{/}] [](/c) [d](/d) tail",
+        "[](/top)\n\n- [{ }] a [](/u) b\n- [{ }] [![](i.png)](/img)\n- [{ }] [**bold**](/b)\n- [{ }] []()",
+        "see [](/p)\n\n# [](/h)\n\n- [{ }] [](/u)\n  more [](/v)\n  - [{/}] [](/w)",
+        "> - [{ }] [](/q)\n> - [{/}] [x](/x)\n>\n> > - [{x}] [](/r)\n\n- [{ }] end",
+        "<details open>\n<summary>s [](/s)</summary>\n- [{ }] [](/u)\n- [{ }] in\n</details>\n\n- [{x}] [](/after)",
+        "> [!NOTE]\n> [](/n)\n> - [{ }] [](/u)\n> - [{/}] alert\n\n- [{ }] after",
+        "| [](/t) | b |\n|---|---|\n| [a](/1) [](/2) | [](/3) |\n\n- [{ }] [](/u)\n- [{ }] below",
+        "[/]: /url\n\n- [/] link [](/u)\n- [{ }] [](/v)\n- [{x}] last\n\n<details open>\n<summary>s</summary>\n- [/] link\n- [{ }] [](/w)\n</details>",
+        "> [!TIP]\n> - [/] link\n> - [{ }] [][/]\n\n- [{ }] [][ref]\n- [{x}] tail\n\n[/]: /url\n[ref]: /r",
+    ];
+    let mut failures = Vec::new();
+    let mut toggled = 0usize;
+    for body in bodies {
+        for head in ["", "---\ntitle: t\n---\n\n"] {
+            let lf = format!("{head}{body}\n");
+            for template in [lf.clone(), lf.replace('\n', "\r\n")] {
+                let (src, boxes) = parse_task_template(&template);
+                let defined = src.contains("[/]: /url");
+                for (nth, &at) in boxes.iter().enumerate() {
+                    let (after, shown) = toggle_nth_task(&root, &src, nth);
+                    if shown != boxes.len() {
+                        failures.push(format!("{src:?}: {shown} boxes of {}", boxes.len()));
+                        break;
+                    }
+                    let next = match src[at..].chars().next().unwrap() {
+                        ' ' => "x",
+                        'x' if !defined => "/",
+                        _ => " ",
+                    };
+                    let mut expected = src.clone();
+                    expected.replace_range(at..at + 1, next);
+                    toggled += 1;
+                    if after != expected {
+                        failures.push(format!("{src:?} box {nth} -> {after:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures
+            .iter()
+            .take(20)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(toggled >= 112, "only {toggled} checkboxes were toggled");
 }

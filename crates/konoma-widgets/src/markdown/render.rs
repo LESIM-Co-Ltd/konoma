@@ -213,6 +213,8 @@ pub struct RenderOut {
     /// pushed at the exact moment `render_item` decided to draw *some* checkbox for that item, so this
     /// is the render pass's own record, not an independent re-scan the caller has to reconcile by
     /// count against what actually ended up on screen (see `app::md_tasks::md_toggle_focused_task`).
+    /// Each marker span carries the index of its own entry (`task_record`): pair them by that
+    /// number, not by counting markers, since a later pass may drop or rebuild one.
     pub tasks: Vec<(char, usize)>,
     /// Every top-level block's own final (post-`decorate_headings_and_extras`) logical row range,
     /// in document order, ascending and non-overlapping — `doc.blocks[i]` drew rows `block_rows[i]`
@@ -511,12 +513,15 @@ pub fn render_doc_aligned(
     math_on: bool,
     aligns: BlockAligns,
 ) -> RenderOut {
+    // Taken from the whole document here, so that a re-parsed `<details>` or alert body, which
+    // cannot see the definitions outside itself, inherits the answer.
+    let document_tasks = super::task_states_in(src, tasks);
     let (mut w, ctx) = new_top_writer(
         width,
         code,
         theme,
         icons,
-        tasks,
+        &document_tasks,
         slot_of,
         mermaid_slot,
         mermaid_caption,
@@ -679,13 +684,14 @@ pub fn render_doc_aligned(
         let block_row_end = w.lines.len() + w.heading_rule_shift;
         block_rows.push(block_row_start..block_row_end);
     }
-    let lines = decorate_headings_and_extras(w.lines, width, icons, tasks, &mut w.task_marks);
+    let mut lines = decorate_headings_and_extras(w.lines, width, icons, tasks, &mut w.task_marks);
+    let tasks = recorded_positions(&mut lines, w.task_marks);
     RenderOut {
         lines,
         images: w.images,
         unsupported,
         code_blocks: w.code_blocks,
-        tasks: recorded_positions(w.task_marks),
+        tasks,
         block_rows,
     }
 }
@@ -782,6 +788,9 @@ pub fn render_doc_diff(
     math_on: bool,
     aligns: BlockAligns,
 ) -> DiffRenderOut {
+    // Each side's blocks are read with that version's own link definitions.
+    let old_tasks = super::task_states_in(old_src, tasks);
+    let new_tasks = super::task_states_in(new_src, tasks);
     let (mut w, ctx) = new_top_writer(
         width,
         code,
@@ -800,9 +809,11 @@ pub fn render_doc_diff(
     for op in ops {
         match *op {
             super::diff::BlockOp::Equal { new: n } => {
+                w.tasks = &new_tasks;
                 render_block(&new.blocks[n], &mut w, new, new_src, ctx);
             }
             super::diff::BlockOp::Insert { new: n } => {
+                w.tasks = &new_tasks;
                 render_marked_block(
                     &mut w,
                     new,
@@ -814,6 +825,7 @@ pub fn render_doc_diff(
                 );
             }
             super::diff::BlockOp::Delete { old: o } => {
+                w.tasks = &old_tasks;
                 render_marked_block(
                     &mut w,
                     old,
@@ -825,6 +837,7 @@ pub fn render_doc_diff(
                 );
             }
             super::diff::BlockOp::Replace { old: o, new: n } => {
+                w.tasks = &old_tasks;
                 render_marked_block(
                     &mut w,
                     old,
@@ -834,6 +847,7 @@ pub fn render_doc_diff(
                     DiffMark::Removed,
                     &mut marks,
                 );
+                w.tasks = &new_tasks;
                 render_marked_block(
                     &mut w,
                     new,
@@ -846,14 +860,15 @@ pub fn render_doc_diff(
             }
         }
     }
-    let lines = decorate_headings_and_extras(w.lines, width, icons, tasks, &mut w.task_marks);
+    let mut lines = decorate_headings_and_extras(w.lines, width, icons, tasks, &mut w.task_marks);
+    let tasks = recorded_positions(&mut lines, w.task_marks);
     DiffRenderOut {
         out: RenderOut {
             lines,
             images: w.images,
             unsupported: Vec::new(),
             code_blocks: w.code_blocks,
-            tasks: recorded_positions(w.task_marks),
+            tasks,
             // A diff render has no use for per-block row bookkeeping of its own: `marks`, above,
             // already carries the row extent of every *changed* block (the only ones the `rendered`
             // presentation needs), and this function's own `Equal` arm draws straight from
@@ -1039,7 +1054,8 @@ fn contains_unsupported(blocks: &[Block], in_quote: bool) -> Option<&'static str
 struct Writer<'m> {
     lines: Vec<Line<'static>>,
     inline_styles: Vec<Style>,
-    link: Option<String>,
+    /// The open link: its URL, and where its label starts (row count and span count at the time).
+    link: Option<(String, usize, usize)>,
     styles: KonomaStyles,
     pending_block_gap: bool,
     math: Option<MathCtx<'m>>,
@@ -1413,13 +1429,26 @@ impl<'m> Writer<'m> {
 
     /// Opens a link: remembers its URL until the matching `leave_link` closes it.
     fn enter_link(&mut self, url: String) {
-        self.link = Some(url);
+        let spans = self.lines.last().map_or(0, |l| l.spans.len());
+        self.link = Some((url, self.lines.len(), spans));
     }
 
     /// Closes the link opened by `enter_link`, appending its URL after the label — see the module
     /// doc comment's "How inline content is rendered" section for the exact span shape this produces.
+    ///
+    /// A link always gets a label: `collapse_links` takes the span before `" ("` as one, so a link
+    /// that wrote nothing (`[](url)`) shows its URL instead of handing over whatever precedes it.
     fn leave_link(&mut self) {
-        if let Some(link) = self.link.take() {
+        if let Some((link, rows, spans)) = self.link.take() {
+            let start = if self.lines.len() == rows { spans } else { 0 };
+            let unlabelled = self.lines.last().is_none_or(|l| {
+                l.spans
+                    .get(start..)
+                    .is_none_or(|label| label.iter().all(|s| s.content.is_empty()))
+            });
+            if unlabelled {
+                self.append_span(Span::styled(link.clone(), self.styles.link()));
+            }
             self.append_span(Span::raw(" ("));
             self.append_span(Span::styled(link, self.styles.link()));
             self.append_span(Span::raw(")"));
@@ -5489,8 +5518,25 @@ fn record_task(w: &mut Writer<'_>, state: char, state_at: usize) {
     }
 }
 
-fn recorded_positions(marks: Vec<TaskMark>) -> Vec<(char, usize)> {
-    marks.into_iter().map(|m| (m.state, m.state_at)).collect()
+/// The finished document's checkbox positions. A record that did not become a box on screen (the row
+/// turned out to be something else) is dropped, and the numbers the boxes carry are updated to match.
+fn recorded_positions(lines: &mut [Line<'static>], marks: Vec<TaskMark>) -> Vec<(char, usize)> {
+    let mut positions = Vec::with_capacity(marks.len());
+    let renumbered: Vec<Option<usize>> = marks
+        .into_iter()
+        .map(|m| {
+            m.drawn.then(|| {
+                positions.push((m.state, m.state_at));
+                positions.len() - 1
+            })
+        })
+        .collect();
+    for span in lines.iter_mut().flat_map(|l| l.spans.iter_mut()) {
+        if let Some(Some(new)) = super::task_record(span).and_then(|old| renumbered.get(old)) {
+            span.style = super::task_record_style(*new);
+        }
+    }
+    positions
 }
 
 /// Renders one list item into `w`, in place — the marker, then, where the item has one, the task
@@ -5691,15 +5737,7 @@ fn render_item(
             // `Event::TaskListMarker` for either kind — see `model::Task`'s own doc comment) still
             // writes the literal `"[ ] "`/`"[x] "` text here (unchanged — matching production, which
             // never decorates an ordered item's own checkbox either) but is never turned into a
-            // sentinel span, so `build_md_items`'s "Nth sentinel on screen == task_marks[N]" ordinal
-            // pairing (see its own doc comment) must never count that entry at all — pushing it
-            // regardless (this file's pre-existing bug, found live: a document mixing an ordered
-            // task list ahead of an unordered one toggled the *ordered* item's own, invisible,
-            // never-decorated checkbox when `Space` was pressed on the *visible*, unordered one)
-            // silently shifted every later unordered task's own ordinal down by one per ordered task
-            // ahead of it in the document, pairing the focused sentinel with a completely different
-            // checkbox's byte offset instead of degrading to `None` the way a genuine count mismatch
-            // does (principle #3) — a wrong answer is worse than a safe refusal.
+            // sentinel span and gets no record: `RenderOut::tasks` holds drawn checkboxes only.
             if counter.is_none() {
                 record_task(w, t.state, t.state_at);
             }
@@ -6139,6 +6177,8 @@ fn render_quote(w: &mut Writer<'_>, doc: &Doc<'_>, src: &str, children: &[Block]
         details_interactive: ctx.details_interactive,
         list_depth: 0,
     };
+    // One list for the whole document, so a box's record number is unique across sub-writers.
+    inner.task_marks = std::mem::take(&mut w.task_marks);
     for child in children {
         render_block(child, &mut inner, doc, src, child_ctx);
     }
@@ -6168,7 +6208,7 @@ fn render_quote(w: &mut Writer<'_>, doc: &Doc<'_>, src: &str, children: &[Block]
     w.images
         .extend(rebase_nested_images(inner.images, base, QUOTE_PREFIX_COLS));
     w.code_blocks.extend(inner.code_blocks);
-    w.task_marks.extend(inner.task_marks);
+    w.task_marks = inner.task_marks;
     // Because of the isolation above, `w.after_math` can never legitimately be `true` here either —
     // nothing inside a quote's own subtree can have set it (`math_here: false`, throughout) — so this
     // stays the plain, unconditional `pending_block_gap = true`, exactly as before this fix.
@@ -6728,6 +6768,8 @@ fn render_bar_prefixed_body(
         details_interactive: false,
         list_depth: 0,
     };
+    // One list for the whole document, so a box's record number is unique across sub-writers.
+    inner.task_marks = std::mem::take(&mut w.task_marks);
     for child in children {
         render_block(child, &mut inner, doc, src, body_ctx);
     }
@@ -6759,7 +6801,7 @@ fn render_bar_prefixed_body(
     // in document order, at the exact point this alert/`<details>` sits in the *outer* walk, matching
     // where its own bar-prefixed lines just landed in `w.lines` two statements up.
     w.code_blocks.extend(inner.code_blocks);
-    w.task_marks.extend(inner.task_marks);
+    w.task_marks = inner.task_marks;
 }
 
 #[cfg(test)]
@@ -9219,13 +9261,12 @@ mod tests {
         // (the actual, reported symptom: before this fix, `decorate_extras`'s own
         // `replace_task_checkbox` never recognized either malformed line as a checkbox at all, so
         // this style was never applied).
-        let checkbox_style = super::super::task_marker_style();
         for line in &out.lines {
             let checkbox = line
                 .spans
                 .iter()
-                .find(|s| s.style == checkbox_style)
-                .unwrap_or_else(|| panic!("no task_marker_style() span on line {line:?}"));
+                .find(|s| super::super::is_task_span(s))
+                .unwrap_or_else(|| panic!("no task marker span on line {line:?}"));
             assert_eq!(checkbox.content.as_ref(), "[ ] ");
         }
         // `task_marks` (what `y c`/write-back/Space-toggle read the byte offset from) must still
@@ -9316,11 +9357,10 @@ mod tests {
     fn checkbox_inside_a_plain_quote_is_decorated_and_recorded() {
         let out = render("> - [ ] quoted task\n", true, false);
         assert_eq!(lines_text(&out), vec!["> - [ ] quoted task"]);
-        let checkbox_style = super::super::task_marker_style();
         let checkbox = out.lines[0]
             .spans
             .iter()
-            .find(|s| s.style == checkbox_style)
+            .find(|s| super::super::is_task_span(s))
             .expect("the checkbox span must carry the Tab-focus sentinel style");
         assert_eq!(checkbox.content.as_ref(), "[ ] ");
         assert_eq!(out.tasks, vec![(' ', 5)], "tasks: {:?}", out.tasks);
@@ -9346,9 +9386,8 @@ mod tests {
     fn checkbox_inside_a_doubly_nested_quote_is_also_decorated() {
         let out = render("> > - [ ] x\n", true, false);
         assert_eq!(lines_text(&out), vec!["> > - [ ] x"]);
-        let checkbox_style = super::super::task_marker_style();
         assert!(
-            out.lines[0].spans.iter().any(|s| s.style == checkbox_style),
+            out.lines[0].spans.iter().any(super::super::is_task_span),
             "lines: {:?}",
             out.lines[0]
         );
@@ -11863,6 +11902,48 @@ mod tests {
                 mark_len,
                 diff_out.out.lines.len()
             );
+        }
+
+        /// Each side of a diff is read with its own link definitions, including inside a
+        /// re-parsed `<details>` body that cannot see them itself.
+        #[test]
+        fn custom_task_states_follow_the_definitions_of_their_own_side() {
+            let plain = "<details open>\n<summary>s</summary>\n- [/] a\n</details>\n";
+            let defined = "<details open>\n<summary>s</summary>\n- [/] b\n</details>\n\n[/]: /u\n";
+            for (old_src, new_src, boxed) in [(plain, defined, "a"), (defined, plain, "a")] {
+                let old = Doc::parse(old_src);
+                let new = Doc::parse(new_src);
+                let ops = crate::markdown::diff::block_ops(&old, &new, old_src, new_src);
+                let diff_out = render_doc_diff(
+                    &old,
+                    old_src,
+                    &new,
+                    new_src,
+                    &ops,
+                    80,
+                    CodeStyle::default(),
+                    "TwoDark",
+                    false,
+                    &[' ', 'x', '/'],
+                    &|_: &str, _: Option<u16>| ImageSlot::Unavailable,
+                    &no_mermaid,
+                    "Enter: full screen",
+                    true,
+                    &no_math,
+                    false,
+                    BlockAligns::default(),
+                );
+                let rows: Vec<String> = diff_out
+                    .out
+                    .lines
+                    .iter()
+                    .filter(|l| l.spans.iter().any(crate::markdown::is_task_span))
+                    .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+                    .collect();
+                assert_eq!(rows.len(), 1, "{old_src:?} -> {new_src:?}: {rows:?}");
+                assert!(rows[0].ends_with(boxed), "{rows:?}");
+                assert_eq!(diff_out.out.tasks.len(), 1);
+            }
         }
 
         /// An `ImagePlacement.line` recorded for a block that survives unchanged (`Equal`) still

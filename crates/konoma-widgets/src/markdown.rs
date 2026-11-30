@@ -1410,14 +1410,10 @@ fn decorate_headings_and_extras(
     width: u16,
     icons: bool,
     tasks: &[char],
-    marks: &mut Vec<TaskMark>,
+    marks: &mut [TaskMark],
 ) -> Vec<Line<'static>> {
     let lines = decorate_headings(lines, width);
-    let lines = decorate_extras(lines, width, icons, tasks, marks);
-    // A recorded position that did not become a box on screen (the row turned out to be a reference
-    // link, say) is dropped, so that the Nth box and the Nth position stay the same checkbox.
-    marks.retain(|m| m.drawn);
-    lines
+    decorate_extras(lines, width, icons, tasks, marks)
 }
 
 /// Small post-passes over tui-markdown output: a thematic break (`---`/`***`/`___`) renders as a
@@ -1544,7 +1540,9 @@ fn replace_task_checkbox(
             if trail_space {
                 disp.push(' ');
             }
-            out.push(Span::styled(disp, task_marker_style()));
+            // The box carries the number of its own record, so whatever later passes do to the
+            // other boxes, this one keeps naming the same source position.
+            out.push(Span::styled(disp, task_record_style(index)));
             inserted = true;
         }
         if b > end {
@@ -1557,6 +1555,25 @@ fn replace_task_checkbox(
 }
 
 // ---- Task-list checkboxes (interactive: Tab focus / Space toggle, wired by the app) ----
+
+/// The configured task states that really are checkbox states in the document `src`: when the
+/// document defines `[c]: url`, a `[c]` in it is a reference link, not a custom task. The GFM states
+/// (space, `x`, `X`) are checkboxes whatever is defined, as pulldown-cmark itself reads them.
+///
+/// `src` has to be the whole document: a definition applies from anywhere in it.
+pub fn task_states_in(src: &str, states: &[char]) -> Vec<char> {
+    let is_gfm = |c: char| matches!(c, ' ' | 'x' | 'X');
+    if states.iter().all(|&c| is_gfm(c)) {
+        return states.to_vec();
+    }
+    let parser = pulldown_cmark::Parser::new_ext(src, model::parse_options());
+    let definitions = parser.reference_definitions();
+    states
+        .iter()
+        .copied()
+        .filter(|&c| is_gfm(c) || definitions.get(c.encode_utf8(&mut [0; 4])).is_none())
+        .collect()
+}
 
 /// The state char if the (whitespace-trimmed) line starts with a task marker (`- [<c>] `, where
 /// `<c>` is a recognized state — ` `/`x`/`X` always, plus the configured custom states), together
@@ -1647,7 +1664,39 @@ pub fn task_marker_style() -> Style {
 
 /// Whether this span is a task marker produced by `replace_task_checkbox`.
 pub fn is_task_span(span: &Span<'_>) -> bool {
-    span.style == task_marker_style() && task_span_state(span.content.as_ref()).is_some()
+    // The underline color is not part of the marker's look: it holds the record number
+    // ([`task_record`]) until [`strip_task_records`] removes it.
+    let style = Style {
+        underline_color: None,
+        ..span.style
+    };
+    style == task_marker_style() && task_span_state(span.content.as_ref()).is_some()
+}
+
+/// The marker style carrying record number `index`. The number rides in the underline color of a
+/// span that is not underlined, so it changes neither the text, its width, nor what is displayed.
+fn task_record_style(index: usize) -> Style {
+    let [_, r, g, b] = (index as u32).to_be_bytes();
+    task_marker_style().underline_color(Color::Rgb(r, g, b))
+}
+
+/// Which entry of [`MdRenderExtras::tasks`] a checkbox marker span stands for. `None` for any other
+/// span, and once the number has been stripped.
+pub fn task_record(span: &Span<'_>) -> Option<usize> {
+    let Some(Color::Rgb(r, g, b)) = span.style.underline_color else {
+        return None;
+    };
+    is_task_span(span).then(|| u32::from_be_bytes([0, r, g, b]) as usize)
+}
+
+/// Removes the record numbers from the checkbox markers. Every consumer of rendered lines calls this
+/// before they can reach the terminal, after it has read the numbers it needs.
+pub fn strip_task_records(lines: &mut [Line<'_>]) {
+    for span in lines.iter_mut().flat_map(|l| l.spans.iter_mut()) {
+        if task_record(span).is_some() {
+            span.style.underline_color = None;
+        }
+    }
 }
 
 /// Recover the state char from a rendered marker span (NF icon→` `/`x`, `[c]`→`c`).

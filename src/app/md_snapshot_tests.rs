@@ -1260,7 +1260,10 @@ fn shared_document_rows_match_the_live_apps_cache_across_the_corpus() {
             },
             &slots,
         );
-        let (lines, _targets) = dr::postprocess(doc.lines, &mut doc.images, &opts, cfg.ui.icons);
+        let (mut lines, _targets) =
+            dr::postprocess(doc.lines, &mut doc.images, &opts, cfg.ui.icons);
+        // What every consumer does before drawing: drop the checkbox record numbers.
+        crate::preview::markdown::strip_task_records(&mut lines);
         let prefix = if cfg.ui.wrap {
             dr::wrap_row_prefix(&lines, SNAPSHOT_WIDTH)
         } else {

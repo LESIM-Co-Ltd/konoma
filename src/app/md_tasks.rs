@@ -66,7 +66,6 @@ impl App {
             return;
         }
         let opts = self.doc_options();
-        let states = opts.task_states.clone();
 
         // Read the full text once: the write is done against the full text (writing back a
         // truncated prefix would blow away the end of the file). Only the verification below is
@@ -81,6 +80,10 @@ impl App {
                 return;
             }
         };
+        // The states that are checkboxes in this document, read from the whole file: a link
+        // definition past the preview's cap still makes `[c]` a link, and nothing may be written
+        // into it (nor may the cycle write one that would turn the box into a link).
+        let states = crate::preview::markdown::task_states_in(&full_src, &opts.task_states);
         // The renderer (`build_decorated`) only sees the prefix truncated by `preview::text::load`'s
         // cap (MAX_BYTES/MAX_LINES). Premise: this prefix's byte positions match the raw file's from
         // the start, so the (line, state_off) obtained below also holds for `full_src` — writing only
@@ -148,12 +151,18 @@ impl App {
             state: cur,
         };
         let loc = &loc;
-        let next = match states
-            .iter()
-            .position(|s| normalize_task_state(*s) == normalize_task_state(cur))
-        {
-            Some(i) => states[(i + 1) % states.len()],
-            None => states[0], // normalize an out-of-array state to the first entry
+        // The exact character first: a space and a tab compare equal once normalized, and a list
+        // holding both would otherwise stay on the first of them for ever.
+        let position = states.iter().position(|&s| s == cur).or_else(|| {
+            states
+                .iter()
+                .position(|s| normalize_task_state(*s) == normalize_task_state(cur))
+        });
+        // An out-of-array state is normalized to the first entry. No entry at all (every
+        // configured state is a link label here) means there is nothing to write.
+        let next_index = position.map_or(0, |i| (i + 1) % states.len().max(1));
+        let Some(&next) = states.get(next_index) else {
+            return;
         };
         // Replace only the single state character (all other bytes are unchanged; CRLF/trailing
         // newline are also preserved). Since it writes against the full text (full_src), the range

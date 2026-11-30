@@ -254,7 +254,7 @@ impl App {
         } else {
             decorated
         };
-        let (lines, targets) = match cache_source {
+        let (mut lines, targets) = match cache_source {
             // The shared diff adapter already ran the post-pass, including math columns.
             MdCacheSource::Diff => (decorated.lines, Vec::new()),
             MdCacheSource::File => konoma_plugin::document_render::postprocess(
@@ -293,6 +293,9 @@ impl App {
                 items
             }
         };
+        // The items now hold each checkbox's source position; the record numbers the markers
+        // carried must not reach the terminal.
+        crate::preview::markdown::strip_task_records(&mut lines);
         let anchors = compute_md_anchors_with_math(&lines, &decorated.images);
         // `lines` was rendered at `render_width` (1 narrower than `width` when `gutter_active` —
         // see this function's own doc comment above). `max_line_cols` measures those lines as

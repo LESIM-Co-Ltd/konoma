@@ -171,7 +171,9 @@ fn lay_out_preview(
             )
         }
     };
-    let (lines, _targets) = postprocess(r.lines, &mut r.images, &dv.options, true);
+    let (mut lines, _targets) = postprocess(r.lines, &mut r.images, &dv.options, true);
+    // Nothing here toggles a checkbox, and the record numbers must not reach the terminal.
+    konoma_widgets::markdown::strip_task_records(&mut lines);
     let row_prefix = if display.wrap && render_width > 0 {
         wrap_row_prefix(&lines, render_width)
     } else {

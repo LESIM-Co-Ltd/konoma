@@ -97,7 +97,7 @@ pub fn content(
             )
         }
         View::Document(doc) => {
-            let (lines, _, _) = md::render_markdown_with_images_aligned(
+            let (mut lines, _, _) = md::render_markdown_with_images_aligned(
                 &doc.markdown,
                 req.cols,
                 md::CodeStyle::default(),
@@ -121,6 +121,8 @@ pub fn content(
                     ),
                 },
             );
+            // Nothing here toggles a checkbox: keep the record numbers off the terminal.
+            md::strip_task_records(&mut lines);
             ProjectContent::Lines(lines)
         }
         View::Message(message) => {
