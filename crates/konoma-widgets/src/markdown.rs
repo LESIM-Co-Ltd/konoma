@@ -1437,9 +1437,32 @@ fn decorate_extras(
                     Style::new().fg(TABLE_BORDER_FG),
                 ));
             }
+            if !l.spans.iter().any(is_task_row_tag) {
+                // Text that merely looks like a checkbox (raw HTML, an escaped or code-span
+                // bracket) has no source position behind it, so it stays text: a marker span here
+                // would be counted as the next recorded checkbox and write that one instead.
+                return l;
+            }
+            let mut l = l;
+            l.spans.retain(|s| !is_task_row_tag(s));
             replace_task_checkbox(l, &joined, icons, tasks)
         })
         .collect()
+}
+
+/// An invisible span the renderer puts on the row of every checkbox whose source position it
+/// recorded. `decorate_extras` turns only those rows into marker spans (and removes the tag), so the
+/// Nth marker on screen and the Nth recorded position are the same checkbox.
+fn task_row_tag() -> Span<'static> {
+    Span::styled("", task_row_tag_style())
+}
+
+fn task_row_tag_style() -> Style {
+    Style::new().add_modifier(Modifier::HIDDEN | Modifier::RAPID_BLINK)
+}
+
+fn is_task_row_tag(span: &Span<'_>) -> bool {
+    span.content.is_empty() && span.style == task_row_tag_style()
 }
 
 /// Replace a leading task-list checkbox (`- [ ] ` / `- [x] ` / a configured custom state like `- [/] `)

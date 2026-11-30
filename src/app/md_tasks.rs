@@ -125,7 +125,13 @@ impl App {
                 // safe even if that ever stopped being true.
                 let end = off + cur.len_utf8();
                 let (a, b) = (on_screen.get(..end)?, on_disk_line.get(..end)?);
-                (a == b).then_some((origin + line_offset, off, cur))
+                // Matching prefixes only say the two texts agree there, not that a checkbox is
+                // there: a wrong position agrees with itself too.
+                (a == b && is_checkbox_state(on_disk_line, off, &states)).then_some((
+                    origin + line_offset,
+                    off,
+                    cur,
+                ))
             });
         let Some((line_no, state_off, cur)) = matched else {
             self.flash = Some(crate::i18n::tr(self.lang, crate::i18n::Msg::TaskFileChanged).into());
@@ -167,6 +173,21 @@ impl App {
         // Redraw (discard md_cache). Since the item count is unchanged, focus stays on the same checkbox.
         self.reload_preview();
     }
+}
+
+/// Whether the character at byte `off` of `line` is a task state between its brackets. Nothing else
+/// may ever be overwritten.
+fn is_checkbox_state(line: &str, off: usize, states: &[char]) -> bool {
+    let (Some(before), Some(rest)) = (line.get(..off), line.get(off..)) else {
+        return false;
+    };
+    let mut rest = rest.chars();
+    let Some(state) = rest.next() else {
+        return false;
+    };
+    before.ends_with('[')
+        && rest.next() == Some(']')
+        && (matches!(state, ' ' | 'x' | 'X') || states.contains(&state))
 }
 
 /// `X` and `x` are the same checked state (GFM treats them identically).

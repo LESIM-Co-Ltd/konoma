@@ -1370,6 +1370,30 @@ fn e2e_markdown_checkbox_enter_toggles_file() {
 }
 
 #[test]
+fn e2e_markdown_checkbox_in_a_reparsed_body_toggles_that_checkbox() {
+    // Both bodies are parsed a second time to be drawn; the position written back must still be a
+    // position in the file. Each has one focusable item before the checkbox or none.
+    for (body, tabs) in [
+        (
+            "# title\n\nintro paragraph here\n\n<details open>\n<summary>s</summary>\n- [ ] task\n</details>\n",
+            2,
+        ),
+        (
+            "# title\n\nintro paragraph here\n\n> [!NOTE]\n> lead\n> - [ ] task\n",
+            1,
+        ),
+    ] {
+        let (mut s, dir) = md_preview(Config::default(), "reparsed_task", body);
+        for _ in 0..tabs {
+            s.tab();
+        }
+        s.enter();
+        let after = std::fs::read_to_string(dir.join("reparsed_task.md")).unwrap();
+        assert_eq!(after, body.replace("[ ]", "[x]"));
+    }
+}
+
+#[test]
 fn e2e_csv_table_cell_navigation() {
     let dir = sandbox("csv_nav");
     seed_files(&dir);

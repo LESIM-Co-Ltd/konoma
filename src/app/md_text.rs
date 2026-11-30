@@ -109,7 +109,8 @@ pub(super) fn build_md_items(
                     // comment): `task_marks` is the model render pass's own record, in document
                     // order, of the identical checkboxes this scan is finding by sentinel span, so
                     // the Nth sentinel and `task_marks[N]` are the same checkbox by construction (one
-                    // render pass, not two independent derivations) — and never absent for a document
+                    // render pass, not two independent derivations, and only a row that pass recorded
+                    // can become a sentinel — see `task_row_tag`) — and never absent for a document
                     // the model renderer drew, which is every document
                     // (`golden_items_match_the_live_app_across_the_corpus` pins that over the whole
                     // corpus; a short record would leave `state_at` `None` and the toggle a no-op).

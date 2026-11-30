@@ -23248,3 +23248,290 @@ fn jj_follow_result_does_not_interrupt_the_project_canvas() {
     );
     assert!(!app.is_git_diff_preview());
 }
+
+/// Containers a Markdown body can sit in. The "glued" ones are the shapes whose body the renderer
+/// has to parse a second time (`<details>` with no blank line, an alert whose header is glued to
+/// its first line); the others are the controls rendered from the one whole-document parse.
+fn reparse_containers(body: &str) -> Vec<(&'static str, String)> {
+    let quoted = |s: &str| -> String { s.lines().map(|l| format!("> {l}\n")).collect() };
+    let indented = |s: &str| -> String { s.lines().map(|l| format!("  {l}\n")).collect() };
+    let glued = format!("<details open>\n<summary>s</summary>\n{body}</details>\n");
+    let glued_open_summary = format!("<details open>\n<summary>s\n{body}</details>\n");
+    let glued_no_summary = format!("<details open>\n{body}</details>\n");
+    let spaced = format!("<details open>\n<summary>s</summary>\n\n{body}\n</details>\n");
+    let glued_alert = format!("> [!NOTE]\n{}", quoted(&format!("lead 日本\n{body}")));
+    let spaced_alert = format!("> [!NOTE]\n>\n{}", quoted(body));
+    vec![
+        ("plain", body.to_string()),
+        ("glued details", glued.clone()),
+        ("glued details, unclosed summary", glued_open_summary),
+        ("glued details, no summary", glued_no_summary),
+        ("spaced details", spaced),
+        ("glued alert", glued_alert.clone()),
+        ("spaced alert", spaced_alert),
+        (
+            "glued alert in a list item",
+            format!("- item\n\n{}", indented(&glued_alert)),
+        ),
+        (
+            "glued details in a list item",
+            format!("- item\n\n{}", indented(&glued)),
+        ),
+        (
+            "glued details in a glued alert",
+            format!("> [!NOTE]\n{}", quoted(&format!("lead\n{glued}"))),
+        ),
+        (
+            "glued alert in glued details",
+            format!("<details open>\n<summary>s</summary>\n{glued_alert}</details>\n"),
+        ),
+        (
+            "glued alert in spaced details",
+            format!("<details open>\n<summary>s</summary>\n\n{glued_alert}\n</details>\n"),
+        ),
+        (
+            "glued details in spaced details",
+            format!("<details open>\n<summary>o</summary>\n\n{glued}\n</details>\n"),
+        ),
+        ("glued alert in a quote", quoted(&glued_alert)),
+    ]
+}
+
+/// What surrounds the container: text before it (so a body-relative offset points somewhere else)
+/// and a checkbox after it (so a mis-paired record shows up).
+fn reparse_documents(body: &str) -> Vec<(String, String)> {
+    let heads = [
+        ("bare", ""),
+        ("heading", "# title\n\nintro paragraph here\n\n"),
+        (
+            "CJK, table, footnote",
+            "# 見出し\n\n本文の段落[^1]。\n\n| a | b |\n|---|---|\n| 一 | 二 |\n\n[^1]: 脚注\n\n",
+        ),
+        (
+            "front matter",
+            "---\ntitle: t\ntags:\n  - one\n---\n\n# title\n\n",
+        ),
+    ];
+    let mut out = Vec::new();
+    for (container, text) in reparse_containers(body) {
+        for (head_name, head) in heads {
+            let lf = format!("{head}{text}\nafter\n\n- [ ] tail\n");
+            for (eol_name, src) in [("LF", lf.clone()), ("CRLF", lf.replace('\n', "\r\n"))] {
+                out.push((format!("{container} / {head_name} / {eol_name}"), src));
+            }
+        }
+    }
+    out
+}
+
+fn open_reparse_doc(root: &std::path::Path, cfg: Config) -> App {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    let mut app = App::new(root.to_path_buf(), cfg).unwrap();
+    app.tab.selected = app
+        .tab
+        .entries
+        .iter()
+        .position(|e| e.path.ends_with("doc.md"))
+        .unwrap();
+    app.tree_activate().unwrap();
+    let mut term = Terminal::new(TestBackend::new(100, 60)).unwrap();
+    term.draw(|fr| crate::ui::render(fr, &mut app)).unwrap();
+    app
+}
+
+/// Whether the renderer reads `body` in `container` as Markdown. In the two other cases it is part
+/// of an HTML block that runs to the next blank line, so nothing in it is a task or a code block.
+fn is_read_as_markdown(container: &str, body: &str) -> bool {
+    let container = container.split(" / ").next().unwrap();
+    let raw = matches!(
+        container,
+        "glued details, unclosed summary" | "glued details in spaced details"
+    );
+    !raw || body.contains("\n\n")
+}
+
+/// Every checkbox written `[ ]` in a document, toggled one at a time through the real preview:
+/// the whole file afterwards must be the original with exactly that `[ ]` turned into `[x]`.
+#[test]
+fn md_task_toggle_in_a_reparsed_body_writes_that_checkbox_only() {
+    let dir = unique_tmp("konoma_task_reparsed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.canonicalize().unwrap();
+    let f = root.join("doc.md");
+    let bodies = [
+        "- [ ] a\n- [ ] 日本語 b\n",
+        "- [ ] a\n  - [ ] 子\n* [ ] c\n",
+        "text\n\n- [ ] loose\n\n- [ ] 二つ目\n",
+    ];
+    let mut failures = Vec::new();
+    let mut toggled = 0usize;
+    for body in bodies {
+        for (name, src) in reparse_documents(body) {
+            let mut boxes: Vec<usize> = src.match_indices("[ ]").map(|(i, _)| i).collect();
+            if !is_read_as_markdown(&name, body) {
+                // Only the checkbox after the container is a task.
+                boxes.drain(..boxes.len() - 1);
+            }
+            std::fs::write(&f, &src).unwrap();
+            let app = open_reparse_doc(&root, Config::default());
+            let items: Vec<usize> = app
+                .md_items
+                .iter()
+                .enumerate()
+                .filter(|(_, it)| matches!(it.kind, MdItemKind::Task { .. }))
+                .map(|(i, _)| i)
+                .collect();
+            if items.len() != boxes.len() {
+                failures.push(format!(
+                    "{name}: {} focusable of {} in {body:?}",
+                    items.len(),
+                    boxes.len()
+                ));
+                continue;
+            }
+            for (item, at) in items.into_iter().zip(boxes) {
+                std::fs::write(&f, &src).unwrap();
+                let mut app = open_reparse_doc(&root, Config::default());
+                app.tab.focused_item = Some(item);
+                app.md_toggle_focused_task();
+                let mut expected = src.clone();
+                expected.replace_range(at..at + 3, "[x]");
+                let after = std::fs::read_to_string(&f).unwrap();
+                toggled += 1;
+                if after != expected {
+                    failures.push(format!("{name} @{at}: {src:?} -> {after:?}"));
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    assert!(toggled > 600, "only {toggled} checkboxes were toggled");
+}
+
+/// The code copy target is text, not a position, but it is read out of the same re-parsed body:
+/// the container must not change what is copied (no quote markers, no lost indentation).
+#[test]
+fn md_code_copy_in_a_reparsed_body_is_the_code_itself() {
+    let dir = unique_tmp("konoma_code_reparsed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.canonicalize().unwrap();
+    let f = root.join("doc.md");
+    let body = "```text\ncode 日本\n    indented\n> not a quote\n```\n";
+    let mut failures = Vec::new();
+    for (name, src) in reparse_documents(body) {
+        std::fs::write(&f, &src).unwrap();
+        let mut app = open_reparse_doc(&root, Config::default());
+        let items: Vec<usize> = app
+            .md_items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| matches!(it.kind, MdItemKind::CodeBlock { .. }))
+            .map(|(i, _)| i)
+            .collect();
+        if items.len() != usize::from(is_read_as_markdown(&name, body)) {
+            failures.push(format!("{name}: {} code blocks", items.len()));
+            continue;
+        }
+        let Some(&item) = items.first() else {
+            continue;
+        };
+        app.tab.focused_item = Some(item);
+        let copied = app.focused_code_text().unwrap_or_default();
+        let copied = copied.replace("\r\n", "\n");
+        if copied.trim_end() != "code 日本\n    indented\n> not a quote" {
+            failures.push(format!("{name}: {copied:?}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Text that is drawn like `- [ ]` but is not a task (raw HTML, an escaped or code-span bracket)
+/// must not become a checkbox: it would take the place of the next real one.
+#[test]
+fn md_task_lookalike_text_does_not_shift_the_checkbox_below_it() {
+    let dir = unique_tmp("konoma_task_lookalike");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.canonicalize().unwrap();
+    let f = root.join("doc.md");
+    let lookalikes = [
+        "<div>\n- [ ] raw\n</div>\n",
+        "<details open>\n<summary>s\n- [ ] raw\n</details>\n",
+        "- \\[ ] escaped\n",
+        "- `[ ]` code span\n",
+        "- &#91; ] entity\n",
+        "\\- [ ] escaped bullet\n",
+        "> <div>\n> - [ ] raw in a quote\n> </div>\n",
+        "> [!NOTE]\n> <div>\n> - [ ] raw in an alert\n> </div>\n",
+    ];
+    let mut failures = Vec::new();
+    for lookalike in lookalikes {
+        let src = format!("{lookalike}\ntext\n\n- [ ] first\n- [/] custom\n");
+        std::fs::write(&f, &src).unwrap();
+        let mut cfg = Config::default();
+        cfg.ui.md_task_states = [" ", "x", "/"].map(String::from).to_vec();
+        let app = open_reparse_doc(&root, cfg.clone());
+        let items: Vec<usize> = app
+            .md_items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| matches!(it.kind, MdItemKind::Task { .. }))
+            .map(|(i, _)| i)
+            .collect();
+        if items.len() != 2 {
+            failures.push(format!("{lookalike:?}: {} checkboxes", items.len()));
+            continue;
+        }
+        std::fs::write(&f, &src).unwrap();
+        let mut app = open_reparse_doc(&root, cfg);
+        app.tab.focused_item = Some(items[0]);
+        app.md_toggle_focused_task();
+        let expected = src.replace("- [ ] first", "- [x] first");
+        let after = std::fs::read_to_string(&f).unwrap();
+        if after != expected {
+            failures.push(format!("{lookalike:?} -> {after:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Whatever position the render pass recorded, only a state character between `[` and `]` is ever
+/// overwritten.
+#[test]
+fn md_task_toggle_refuses_a_position_that_is_not_a_checkbox() {
+    let dir = unique_tmp("konoma_task_refuse");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.canonicalize().unwrap();
+    let f = root.join("doc.md");
+    let src = "# title [a] [ ) ( ] xx\n\n- [ ] task\n";
+    std::fs::write(&f, src).unwrap();
+    let real = src.find("- [ ]").unwrap() + 3;
+    let mut tried = 0usize;
+    for wrong in (0..src.len()).filter(|&i| i != real) {
+        let mut app = open_reparse_doc(&root, Config::default());
+        let item = app
+            .md_items
+            .iter()
+            .position(|it| matches!(it.kind, MdItemKind::Task { .. }))
+            .unwrap();
+        app.md_items[item].kind = MdItemKind::Task {
+            state: ' ',
+            state_at: Some(wrong),
+        };
+        app.tab.focused_item = Some(item);
+        app.md_toggle_focused_task();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), src, "offset {wrong}");
+        tried += 1;
+    }
+    assert_eq!(tried, src.len() - 1);
+}

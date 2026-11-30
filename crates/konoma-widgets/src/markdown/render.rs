@@ -172,9 +172,9 @@ use super::{
     math_url, mermaid_diagram_col, mermaid_fence_url, mermaid_placeholder_lines, next_details_open,
     normalize_cell, pad_to_width, parse_cell_segments_with_math, prefix_link_icons,
     render_html_block, render_mermaid_block, render_table_cells, scan_inline_math, scan_math_spans,
-    task_prefix_state, AlertKindColor, BlockAligns, CellAttrs, CellImage, CellSeg, CodeStyle,
-    ColAlign, ImagePlacement, ImageSlot, KonomaStyles, MathPart, MathSlot, MermaidSlot, SourceRun,
-    TableCells,
+    task_prefix_state, task_row_tag, AlertKindColor, BlockAligns, CellAttrs, CellImage, CellSeg,
+    CodeStyle, ColAlign, ImagePlacement, ImageSlot, KonomaStyles, MathPart, MathSlot, MermaidSlot,
+    SourceRun, TableCells,
 };
 
 /// What `render_doc` produced: the decorated lines (same shape `render_markdown_with_images`
@@ -5475,6 +5475,15 @@ fn render_list(
     }
 }
 
+/// Records the checkbox just written on the current row: its source position, and the tag that lets
+/// `decorate_extras` draw it as one. The two only ever happen together.
+fn record_task(w: &mut Writer<'_>, state: char, state_at: usize) {
+    w.task_marks.push((state, state_at));
+    if let Some(line) = w.lines.last_mut() {
+        line.spans.push(task_row_tag());
+    }
+}
+
 /// Renders one list item into `w`, in place — the marker, then, where the item has one, the task
 /// marker, then, for the item's own remaining content, whichever of
 /// `render_paragraph`/`render_block`/`walk_inline` its own first child calls for (see below).
@@ -5683,7 +5692,7 @@ fn render_item(
             // checkbox's byte offset instead of degrading to `None` the way a genuine count mismatch
             // does (principle #3) — a wrong answer is worse than a safe refusal.
             if counter.is_none() {
-                w.task_marks.push((t.state, t.state_at));
+                record_task(w, t.state, t.state_at);
             }
         }
         None => {
@@ -5693,7 +5702,7 @@ fn render_item(
                 // `task_prefix_state`'s identical check on the *rendered* line) — an ordered item's
                 // own source starts with a digit, so `custom_task` is already `None` for one, with
                 // nothing left for a second gate to filter out.
-                w.task_marks.push((state, item_src_start + off));
+                record_task(w, state, item_src_start + off);
             }
         }
     }
@@ -6243,7 +6252,8 @@ fn rebase_nested_images(
 /// `render_details_from_model`'s own `glued_body` reparses a `<details>` block's *entire* raw body in
 /// one shot, never split at whatever sibling boundary the pathological gluing happened to fall on).
 ///
-/// This function then does the identical thing `render_details_from_model` already does for a glued
+/// This function then does the identical thing (through the shared [`render_reparsed_body`])
+/// `render_details_from_model` already does for a glued
 /// `<details>` body (`model::BlockKind::Details.glued_body`): copies that raw range out, strips its own
 /// per-line blockquote marker (`dequote_alert_body` — every physical line in that range still carries
 /// its own literal `>`, since `Block::src` is a contiguous byte range into the *whole* document, not a
@@ -6274,33 +6284,8 @@ fn render_alert_from_model(
     let bar = alert_bar(kind.color());
     match glued_alert_body(children, header_end) {
         Some(glued_range) => {
-            // Owned, not borrowed from `src`: `Doc::parse` needs a string that outlives this whole
-            // call — mirrors `render_details_from_model`'s own identical `body_src` for
-            // `glued_body`, see that function's own doc comment for why an isolated copy, not a
-            // slice of `src`, is the right shape here.
-            let base = glued_range.start;
-            let (body_src, line_map) = dequote_alert_body(&src[glued_range]);
-            let nested = Doc::parse(&body_src);
-            // `render_bar_prefixed_body` merges its own inner `Writer`'s `task_marks` onto `w`'s
-            // (`w.task_marks.extend(inner.task_marks)`) — always appended, never inserted — so the
-            // slice pushed by *this* call is exactly the tail starting at `marks_before`. Every one of
-            // those offsets was computed against `body_src` (`Writer::render_item`'s own `t.state_at`/
-            // `item_src_start + off`, both "absolute byte offset into `src`" for whichever `src` this
-            // particular call was handed — `body_src` here, not the real file) — see
-            // `remap_glued_alert_offset`'s own doc comment for why translating them back is not just
-            // "add `base`": `dequote_alert_body` does not merely slice, it strips a different number of
-            // marker bytes off every physical line, so no single constant offset holds across a line
-            // boundary. Left unmapped, `Space`/`Enter` on a real task inside a glued alert body writes
-            // its new state character at the *wrong* byte in the user's actual file — confirmed
-            // directly: `app::tests::md_task_toggle_is_byte_exact_across_the_corpus` failed on exactly
-            // this shape (`task_corpus: task-lookalike inside an indented block nested in an alert
-            // stays literal`) before this remap existed, "別の位置を書き換えた" against a real temp
-            // file, not merely a mismatched assertion in isolation.
-            let marks_before = w.task_marks.len();
-            render_bar_prefixed_body(w, &nested, &body_src, &nested.blocks, bar);
-            for mark in &mut w.task_marks[marks_before..] {
-                mark.1 = base + remap_glued_alert_offset(mark.1, &line_map);
-            }
+            let body = ReparsedBody::dequoted(src, glued_range);
+            render_reparsed_body(w, &body, bar);
         }
         None => {
             let trimmed = trim_leading_header(children, doc, header_end);
@@ -6361,8 +6346,8 @@ fn glued_alert_body(children: &[Block], header_end: usize) -> Option<Range<usize
 /// Also returns a `line_map`, `(dequoted_line_start, raw_line_start)` pairs in source order, one per
 /// physical line — `remap_glued_alert_offset`'s own input, and the reason this function does *not*
 /// just return `String` the way an earlier version did: unlike `render_details_from_model`'s own
-/// `glued_body` (whose `body_src` is a plain, unmodified slice of `src`, so `range.start` alone is
-/// already the right correction for anything the isolated re-render reports), this function *removes*
+/// `glued_body` (a plain, unmodified slice of `src`, where the start of the range is the whole
+/// correction — [`ReparsedBody::slice`]), this function *removes*
 /// bytes — a different number per line (a bare `>` strips one, `> ` strips two, an already-marker-free
 /// line strips zero) — so no single constant offset can translate a `body_src`-relative position back
 /// into `raw`'s own coordinate space; only a per-line table can. `raw`'s own EOL sequence (`\n` or a
@@ -6400,8 +6385,8 @@ fn dequote_alert_body(raw: &str) -> (String, Vec<(usize, usize)>) {
 /// line in the order `dequote_alert_body`'s own loop visited them, so `partition_point` applies) and
 /// carries the same within-line distance over to the raw side: the dequoted and raw text are
 /// byte-identical from the marker's own end through that line's own terminator, so an offset `d` bytes
-/// into the dequoted line is also `d` bytes into the raw one. `render_alert_from_model`'s own call site
-/// adds `glued_range.start` on top of this function's own result — `line_map`'s "raw" side is relative
+/// into the dequoted line is also `d` bytes into the raw one. [`ReparsedBody::source_offset`]
+/// adds the start of the cut on top of this function's own result — `line_map`'s "raw" side is relative
 /// to `raw` (`dequote_alert_body`'s own parameter, itself already `src[glued_range]`), not to the whole
 /// document, so this function alone cannot produce an absolute `src` offset on its own.
 fn remap_glued_alert_offset(body_offset: usize, line_map: &[(usize, usize)]) -> usize {
@@ -6556,17 +6541,64 @@ fn render_details_from_model(
         if !children.is_empty() {
             render_bar_prefixed_body(w, doc, src, children, details_bar());
         } else if let Some(range) = glued_body {
-            // Owned, not borrowed from `src`: `Doc::parse` needs a string that outlives this whole
-            // call, and this one's own text has nothing to do with the outer document's lifetime —
-            // see this function's own doc comment on why an isolated copy, not a slice of `src`, is
-            // the right shape here.
-            let body_src = src[range].to_string();
-            let nested = Doc::parse(&body_src);
-            render_bar_prefixed_body(w, &nested, &body_src, &nested.blocks, details_bar());
+            render_reparsed_body(w, &ReparsedBody::slice(src, range), details_bar());
         }
     }
     w.pending_block_gap = false;
     w.fresh_boundary = true;
+}
+
+/// A body that has to be parsed a second time (a glued `<details>` body, a glued alert body): a
+/// copy cut out of the enclosing text, together with the way back into that text. Everything the
+/// nested render records as a byte position is relative to `text`, so it cannot leave
+/// [`render_reparsed_body`] without going through [`ReparsedBody::source_offset`].
+struct ReparsedBody {
+    text: String,
+    /// Where the cut starts in the enclosing text.
+    base: usize,
+    /// `(line start in `text`, matching position in the cut)`, one entry per line whose start moved
+    /// (see `dequote_alert_body`).
+    line_map: Vec<(usize, usize)>,
+}
+
+impl ReparsedBody {
+    /// `src[range]`, byte for byte.
+    fn slice(src: &str, range: Range<usize>) -> Self {
+        ReparsedBody {
+            base: range.start,
+            text: src[range].to_string(),
+            line_map: vec![(0, 0)],
+        }
+    }
+
+    /// `src[range]` with one level of blockquote marker removed from every line.
+    fn dequoted(src: &str, range: Range<usize>) -> Self {
+        let base = range.start;
+        let (text, line_map) = dequote_alert_body(&src[range]);
+        ReparsedBody {
+            text,
+            base,
+            line_map,
+        }
+    }
+
+    /// The offset into the enclosing text of the byte at `offset` in `text`.
+    fn source_offset(&self, offset: usize) -> usize {
+        self.base + remap_glued_alert_offset(offset, &self.line_map)
+    }
+}
+
+/// Parses `body` on its own and renders it behind `bar` — the only place this file parses anything a
+/// second time. The positions the nested render recorded are translated into the enclosing text's
+/// coordinates here, so a re-parse inside a re-parse composes: each level translates by one step.
+fn render_reparsed_body(w: &mut Writer<'_>, body: &ReparsedBody, bar: Span<'static>) {
+    let nested = Doc::parse(&body.text);
+    // The nested render only ever appends to `task_marks`, so its own entries are the tail.
+    let marks_before = w.task_marks.len();
+    render_bar_prefixed_body(w, &nested, &body.text, &nested.blocks, bar);
+    for (_, at) in &mut w.task_marks[marks_before..] {
+        *at = body.source_offset(*at);
+    }
 }
 
 /// Shared body-rendering half of `render_alert_from_model`/`render_details_from_model`: renders
