@@ -31,7 +31,8 @@ impl App {
     ///   3. require the line of the file that would be rewritten, **read fresh from disk right now**,
     ///      to be byte-identical up to and including the state char, which both proves the byte offset
     ///      transfers verbatim and catches an external edit since the render;
-    ///   4. require that whole line to hold a checkbox there (`is_checkbox_state`).
+    ///   4. require that whole line to hold a checkbox there (`is_checkbox_state`), and not to be part
+    ///      of the file's front matter.
     ///
     /// Anything that cannot be matched refuses (principle #3) — refusing costs the reader one
     /// keypress, writing to the wrong line costs them their file.
@@ -88,22 +89,11 @@ impl App {
         let (capped_lines, _) = crate::preview::text::cap_lines(full_src.as_bytes());
         let capped = capped_lines.join("\n");
         // The renderer also strips front matter before drawing, so `pre_origin` counts lines from
-        // below it: add back how many lines were taken off the top (0 with no front matter / the
-        // setting OFF). Counted against the body's `split`, since the body keeps blank lines at its
-        // end that `lines` would not count.
-        let (front_matter, body) = if opts.front_matter {
-            crate::preview::markdown::strip_front_matter(&capped)
-        } else {
-            (None, String::new())
-        };
-        let line_offset = if front_matter.is_some() {
-            capped
-                .lines()
-                .count()
-                .saturating_sub(body.split('\n').count())
-        } else {
-            0
-        };
+        // below it: add back how many lines were taken off the top.
+        let line_offset = front_matter_lines(&capped, opts.front_matter);
+        // Whether a line *is* front matter is decided on the whole file: where the closing fence is
+        // past the preview's cap, the renderer drew the YAML as body text, checkboxes included.
+        let protected_lines = front_matter_lines(&full_src, opts.front_matter);
         let Some(cache) = self.md_cache.as_ref() else {
             self.flash = Some(crate::i18n::tr(self.lang, crate::i18n::Msg::TaskFileChanged).into());
             self.reload_preview();
@@ -121,6 +111,9 @@ impl App {
                 // Everything below checks the very line that would be rewritten, whole: not the
                 // capped or front-matter-stripped text the renderer saw.
                 let line_no = origin + line_offset;
+                if line_no < protected_lines {
+                    return None;
+                }
                 let on_disk_line = full_src.split('\n').nth(line_no)?;
                 // The write replaces exactly one character at `off`, so what has to hold is that the
                 // bytes up to and including it are the same in both texts — not that the whole line
@@ -180,6 +173,22 @@ impl App {
         }
         // Redraw (discard md_cache). Since the item count is unchanged, focus stays on the same checkbox.
         self.reload_preview();
+    }
+}
+
+/// How many lines at the top of `text` are front matter, by the same rule the renderer strips it
+/// with (0 with none, or the setting off). Counted against the body's `split`, since the body keeps
+/// blank lines at its end that `lines` would not count.
+fn front_matter_lines(text: &str, enabled: bool) -> usize {
+    if !enabled {
+        return 0;
+    }
+    match crate::preview::markdown::strip_front_matter(text) {
+        (Some(_), body) => text
+            .lines()
+            .count()
+            .saturating_sub(body.split('\n').count()),
+        (None, _) => 0,
     }
 }
 

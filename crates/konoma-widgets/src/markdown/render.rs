@@ -5585,6 +5585,16 @@ fn recorded_positions(lines: &mut [Line<'static>], marks: Vec<TaskMark>) -> Vec<
     positions
 }
 
+/// Where the bullet of the list item whose range starts at `start` is. The parser's range often
+/// starts right there, but it can also start earlier: at the item's indentation, at a blank line
+/// before it, or (with a tab after `>`) at the quote marker around it. None of the characters
+/// skipped here can be a list marker.
+fn item_marker_at(src: &str, start: usize) -> usize {
+    src[start..]
+        .find(|c| !matches!(c, ' ' | '\t' | '\r' | '\n' | '>'))
+        .map_or(src.len(), |off| start + off)
+}
+
 /// Renders one list item into `w`, in place — the marker, then, where the item has one, the task
 /// marker, then, for the item's own remaining content, whichever of
 /// `render_paragraph`/`render_block`/`walk_inline` its own first child calls for (see below).
@@ -5682,15 +5692,8 @@ fn render_item(
     // inline content (see `model::Task`'s own doc comment and
     // `custom_task_state_char_is_not_recognized_as_a_task_by_pulldown_cmark`). Detected here the
     // identical way `decorate_extras`'s own `replace_task_checkbox` detects one on a *rendered*
-    // line's text (`task_prefix_state`) — but applied to this item's own source range instead:
-    // `item_src_start` is always the item's own bullet character (`- `/`* `/`+ `), regardless of
-    // nesting — a list item's own marker is never repeated on a continuation line the way a block
-    // quote's `>` is, and never carries a parent list's own indentation either (both confirmed
-    // directly against the model: `item.src` for a nested item, or one inside a block quote, starts
-    // exactly at its own bullet byte, indentation and any `>` prefix already excluded — see this
-    // file's own module doc comment's citation of `model.rs`'s equivalent tests) — so
-    // `task_prefix_state`'s own "first byte must be a bullet" check is safe to run directly against
-    // `src[item_src_start..]` with no line re-slicing of any kind on this file's own part.
+    // line's text (`task_prefix_state`) — but applied to this item's own source instead, starting at
+    // its bullet (`item_marker_at`: the item's range does not always start there).
     //
     // Only the item's own **first physical line** is a candidate (a checkbox's own trailing `]` must
     // be followed by whitespace or end-of-line, never a literal `\n` — the "any text after it" case
@@ -5700,12 +5703,12 @@ fn render_item(
     // `task`'s own match below, both because it decides `checkbox_shares_the_marker_row`
     // (`loose_first`'s own gap has to be settled before anything writes to `w.lines`) and because
     // the `None` arm below reuses this exact value instead of re-deriving it a second time.
+    // `(state, byte offset of the state character in `src`)`.
     let custom_task = if task.is_none() {
-        let first_line_end = src[item_src_start..]
-            .find('\n')
-            .map_or(src.len(), |off| item_src_start + off);
-        let first_line = &src[item_src_start..first_line_end];
-        task_prefix_state(first_line, w.tasks)
+        let marker = item_marker_at(src, item_src_start);
+        // Without its line ending: a `\r` would not count as the end of a text-less marker.
+        let first_line = src[marker..].lines().next().unwrap_or("");
+        task_prefix_state(first_line, w.tasks).map(|(state, off)| (state, marker + off))
     } else {
         None
     };
@@ -5789,19 +5792,18 @@ fn render_item(
             }
         }
         None => {
-            if let Some((state, off)) = custom_task {
-                // No equivalent gate needed here: `custom_task` (above) already requires
-                // `src[item_src_start..]`'s own first byte to be a bullet char (mirroring
-                // `task_prefix_state`'s identical check on the *rendered* line) — an ordered item's
-                // own source starts with a digit, so `custom_task` is already `None` for one, with
-                // nothing left for a second gate to filter out.
-                record_task(w, state, item_src_start + off);
+            if let Some((state, state_at)) = custom_task {
+                // No equivalent gate needed here: `custom_task` (above) already requires a bullet
+                // char at the item's marker (mirroring `task_prefix_state`'s identical check on the
+                // *rendered* line) — an ordered item's marker is a digit, so `custom_task` is already
+                // `None` for one, with nothing left for a second gate to filter out.
+                record_task(w, state, state_at);
             }
         }
     }
 
-    // Where a custom task's `[` is, and its state: `off` is the state character's, one byte on.
-    let task_marker = custom_task.map(|(state, off)| (item_src_start + off - 1, state));
+    // Where a custom task's `[` is, and its state: the `[` is one byte before the state character.
+    let task_marker = custom_task.map(|(state, state_at)| (state_at - 1, state));
 
     let mut rest = children;
     if let Some(first) = children.first() {

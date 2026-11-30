@@ -24122,3 +24122,197 @@ fn md_task_toggle_changes_only_the_focused_box_among_links_and_containers() {
     );
     assert!(toggled >= 112, "only {toggled} checkboxes were toggled");
 }
+
+/// A custom task item the parser's range does not start at the bullet of (indentation, a blank
+/// line before it, a tab after `>`): it is a box wherever `[ ]` is one, and cycling it changes
+/// its one state character and comes back round.
+#[test]
+fn md_custom_task_after_indentation_is_a_box_and_cycles() {
+    let (_dir, root) = task_tmp("konoma_task_indented");
+    let f = root.join("doc.md");
+    let mut cfg = Config::default();
+    cfg.ui.md_task_states = [" ", "/", "x"].map(String::from).to_vec();
+    // `{i}` indentation, `{b}` bullet, `{s}` state, `{g}` the line break between items.
+    let templates = [
+        "{i}{b} [{s}] 日本語{g}{i}{b} [{s}] two",
+        "{i}{b} [{s}] 親{g}{i}  {b} [{s}] 子{g}{i}    {b} [{s}] 孫{g}{i}      {b} [{s}] 深い",
+        "{i}{b}   [{s}] wide{g}{i}    {b}   [{s}] 子{g}{i}        {b}   [{s}] 孫",
+        "{b} root{g}{i}{b} [{s}] 子{g}{i}{b} [{s}] 弟",
+        "text\n\n{i}{b} [{s}] after text",
+        "> {i}{b} [{s}] quoted{g}> {i}{b} [{s}] 引用",
+        ">{i}{b} [{s}] no space",
+        "> {b} root{g}> {i}{b} [{s}] nested quote",
+        "> [!NOTE]\n> {i}{b} [{s}] alert{g}> {i}{b} [{s}] 注意",
+        "<details open>\n<summary>s</summary>\n{i}{b} [{s}] packed{g}{i}{b} [{s}] 詰め\n</details>",
+        "<details open>\n<summary>s</summary>\n\n{i}{b} [{s}] spaced{g}{i}{b} [{s}] 空き\n\n</details>",
+        "{i}{b} [{s}]{g}{i}{b} [{s}]",
+    ];
+    let mut failures = Vec::new();
+    let (mut documents, mut boxes_seen, mut toggled) = (0usize, 0usize, 0usize);
+    for template in templates {
+        for indent in ["", " ", "  ", "   ", "\t"] {
+            for bullet in ["-", "*", "+"] {
+                for loose in [false, true] {
+                    // A blank line would end the HTML block of the packed `<details>`: that is
+                    // the spaced template's shape, so this one only comes tight.
+                    if loose && template.contains("packed") {
+                        continue;
+                    }
+                    let gap = match (loose, template.starts_with('>')) {
+                        (false, _) => "\n",
+                        (true, false) => "\n\n",
+                        (true, true) => "\n>\n",
+                    };
+                    for crlf in [false, true] {
+                        let build = |state: &str| {
+                            let s = template
+                                .replace("{g}", gap)
+                                .replace("{i}", indent)
+                                .replace("{b}", bullet)
+                                .replace("{s}", state)
+                                + "\n";
+                            if crlf {
+                                s.replace('\n', "\r\n")
+                            } else {
+                                s
+                            }
+                        };
+                        let open = |src: &str| {
+                            std::fs::write(&f, src).unwrap();
+                            open_reparse_doc(&root, cfg.clone())
+                        };
+                        let standard = task_items(&open(&build(" "))).len();
+                        let src = build("/");
+                        let shown = task_items(&open(&src)).len();
+                        documents += 1;
+                        if shown != standard {
+                            failures.push(format!("{src:?}: {shown} boxes, `[ ]` {standard}"));
+                            continue;
+                        }
+                        boxes_seen += shown;
+                        let states: Vec<usize> =
+                            src.match_indices("[/]").map(|(i, _)| i + 1).collect();
+                        if shown != 0 && shown != states.len() {
+                            failures.push(format!("{src:?}: {shown} of {}", states.len()));
+                            continue;
+                        }
+                        for (nth, &at) in states.iter().enumerate().take(shown) {
+                            std::fs::write(&f, &src).unwrap();
+                            for next in ["x", " ", "/"] {
+                                let mut app = open_reparse_doc(&root, cfg.clone());
+                                app.tab.focused_item = task_items(&app).get(nth).copied();
+                                app.md_toggle_focused_task();
+                                let mut expected = src.clone();
+                                expected.replace_range(at..at + 1, next);
+                                let after = std::fs::read_to_string(&f).unwrap();
+                                toggled += 1;
+                                if after != expected {
+                                    failures.push(format!("{src:?} box {nth} -> {after:?}"));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("documents {documents} boxes {boxes_seen} toggles {toggled}");
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures
+            .iter()
+            .take(30)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert_eq!(documents, (12 * 2 - 1) * 5 * 3 * 2);
+    assert!(boxes_seen >= 1100, "only {boxes_seen} boxes");
+    assert!(toggled >= 3300, "only {toggled} toggles");
+}
+
+/// Front matter whose closing fence is past the preview's cap is drawn as body text, boxes
+/// included; the YAML in the file is still never written.
+#[test]
+fn md_task_toggle_never_writes_into_front_matter_closed_past_the_cap() {
+    let (_dir, root) = task_tmp("konoma_task_fm_cap");
+    let f = root.join("doc.md");
+    let by_lines = |close: &str| {
+        format!(
+            "---\nitems:\n  - [ ]\n  - [/]\nnotes: |\n{}{close}\n\nbody\n",
+            "  padding\n".repeat(4996)
+        )
+    };
+    let by_bytes = |close: &str| {
+        format!(
+            "---\nitems:\n  - [ ]\n  - [/]\nnotes: |\n  {}\n{close}\n\nbody\n",
+            "a".repeat(konoma_widgets::text::MAX_BYTES)
+        )
+    };
+    let mut checked = 0usize;
+    for close in ["---", "..."] {
+        for lf in [by_lines(close), by_bytes(close)] {
+            for src in [lf.clone(), lf.replace('\n', "\r\n")] {
+                for nth in 0..2 {
+                    std::fs::write(&f, &src).unwrap();
+                    let mut app = open_reparse_doc(&root, task_states_config());
+                    let items = task_items(&app);
+                    assert_eq!(
+                        items.len(),
+                        2,
+                        "premise: the YAML is drawn as body ({close})"
+                    );
+                    app.tab.focused_item = Some(items[nth]);
+                    app.flash = None;
+                    app.md_toggle_focused_task();
+                    assert!(
+                        std::fs::read_to_string(&f).unwrap() == src,
+                        "front matter was written ({close}, box {nth})"
+                    );
+                    assert_eq!(
+                        app.flash.as_deref(),
+                        Some(crate::i18n::tr(app.lang, crate::i18n::Msg::TaskFileChanged))
+                    );
+                    checked += 1;
+                }
+                // With front matter off, those lines are body like any other.
+                let mut cfg = task_states_config();
+                cfg.ui.md_frontmatter = false;
+                std::fs::write(&f, &src).unwrap();
+                let mut app = open_reparse_doc(&root, cfg);
+                app.tab.focused_item = Some(task_items(&app)[0]);
+                app.md_toggle_focused_task();
+                assert!(
+                    std::fs::read_to_string(&f).unwrap() == src.replacen("[ ]", "[x]", 1),
+                    "front matter off ({close})"
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 2 * 2 * 2 * 3);
+}
+
+/// Below front matter, boxes stay writable, in a file longer than either cap too.
+#[test]
+fn md_task_toggle_below_front_matter_of_a_capped_file_writes() {
+    let (_dir, root) = task_tmp("konoma_task_fm_body");
+    let long_lines = "line\n".repeat(6000);
+    let long_bytes = "a".repeat(konoma_widgets::text::MAX_BYTES);
+    let mut checked = 0usize;
+    for head in ["---\nk: v\n---\n", "---\n---\n", "---\nk: v\n...\n"] {
+        for tail in ["", long_lines.as_str(), long_bytes.as_str()] {
+            let lf = format!("{head}- [ ] first\n\n{tail}\n");
+            for src in [lf.clone(), lf.replace('\n', "\r\n")] {
+                let (after, boxes) = toggle_nth_task(&root, &src, 0);
+                assert_eq!(boxes, 1, "{head:?}");
+                assert!(after == src.replacen("[ ]", "[x]", 1), "{head:?}");
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 3 * 3 * 2);
+}
