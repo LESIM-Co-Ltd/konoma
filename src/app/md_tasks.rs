@@ -214,9 +214,10 @@ const MAX_DETAILS_DEPTH: usize = 64;
 /// `line_no`: not in the front matter, and its `[` is the first thing a bullet item holds, as
 /// pulldown-cmark reads the bytes with the preview's parser options. The one exception is the body
 /// of a `<details>` written without blank lines, which is raw HTML in the file and which the
-/// preview reads as Markdown: what follows the opening tags is read again by the same rule, and the
-/// box is refused unless the raw block up to it is only text and whole ordinary tags
-/// (`only_whole_tags_before`).
+/// preview reads as Markdown: what follows the opening tags is read again by the same rule. The
+/// guarantee is that a write changes only the state character of the box selected on screen;
+/// whether an HTML reading of the file would take that byte for an attribute value or hidden
+/// content is not judged.
 /// Works from the event stream alone (no tree, no recursion), so nesting depth costs no stack.
 pub(super) fn source_has_task_box(
     src: &str,
@@ -232,7 +233,7 @@ pub(super) fn source_has_task_box(
     };
     let mut text = std::borrow::Cow::Borrowed(src);
     // The file itself, then one more reading per `<details>` level.
-    for level in 0..=MAX_DETAILS_DEPTH {
+    for _ in 0..=MAX_DETAILS_DEPTH {
         let block = match read_at(&text, at) {
             ReadAt::TaskBox => return true,
             ReadAt::Other => return false,
@@ -241,10 +242,6 @@ pub(super) fn source_has_task_box(
         let Some((body, inside)) = block.after_details_tags(at) else {
             return false;
         };
-        // Once, on the file's own block: deeper blocks are parts of it.
-        if level == 0 && !only_whole_tags_before(&block.text, body + inside, body) {
-            return false;
-        }
         let Some(rest) = block.text.get(body..) else {
             return false;
         };
@@ -335,72 +332,6 @@ fn tabs_to_indented_code(text: &str, from: usize, to: usize) -> bool {
     };
     let marker_end = column(0, &head[head.rfind('\n').map_or(0, |i| i + 1)..]);
     gap.contains('\t') && column(marker_end, gap) - marker_end >= 5
-}
-
-/// Elements whose content a browser does not read as markup, or does not show.
-const RAW_TEXT_ELEMENTS: [&str; 12] = [
-    "script",
-    "style",
-    "pre",
-    "textarea",
-    "title",
-    "xmp",
-    "iframe",
-    "noembed",
-    "noframes",
-    "noscript",
-    "plaintext",
-    "template",
-];
-
-/// Whether `block[..end]`, a raw HTML block up to a box, is only text and whole ordinary tags.
-/// Refused: anything starting `<!` or `<?`, any tag of `RAW_TEXT_ELEMENTS` (closed or not), `</`
-/// without a letter, and a tag that cannot be read or does not end before `end`. No closer is
-/// searched for, and Markdown code gets no exemption: the file holds this as raw HTML. Past
-/// `body`, where lines may carry quote markers, a tag may not end with a `>` that is first on its
-/// line. One pass.
-fn only_whole_tags_before(block: &str, end: usize, body: usize) -> bool {
-    let Some(text) = block.get(..end) else {
-        return false;
-    };
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while let Some(found) = text.get(i..).and_then(|rest| rest.find('<')) {
-        i += found;
-        let name_at = match bytes.get(i + 1) {
-            Some(b'!' | b'?') => return false,
-            Some(b'/') if bytes.get(i + 2).is_some_and(u8::is_ascii_alphabetic) => i + 2,
-            Some(b'/') => return false,
-            Some(c) if c.is_ascii_alphabetic() => i + 1,
-            _ => {
-                i += 1;
-                continue;
-            }
-        };
-        let Some(name_len) = bytes[name_at..]
-            .iter()
-            .position(|&c| c.is_ascii_whitespace() || matches!(c, b'/' | b'>'))
-        else {
-            return false;
-        };
-        let name = &bytes[name_at..name_at + name_len];
-        if name.iter().any(|c| b"<\"'=".contains(c))
-            || RAW_TEXT_ELEMENTS
-                .iter()
-                .any(|raw| name.eq_ignore_ascii_case(raw.as_bytes()))
-        {
-            return false;
-        }
-        let Some(after) = tag_end(text, name_at + name_len) else {
-            return false;
-        };
-        let before_close = text[..after - 1].trim_end_matches([' ', '\t', '\r']);
-        if i >= body && before_close.ends_with('\n') {
-            return false;
-        }
-        i = after;
-    }
-    true
 }
 
 /// The content of one HTML block, without the markers of the containers around it, and where each

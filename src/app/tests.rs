@@ -24769,7 +24769,6 @@ fn md_task_toggle_leaves_text_a_pre_pass_turned_into_a_box() {
         "<details open>\n<pre>\n</pre<sup></sup>>\n- [ ] hidden\n</pre>\n</details>\n\n- [{ }] real\n",
         // Comments around the summary of a `<details>`.
         "<details open><summary>s</summary><!--\n- [ ] hidden\n-->\n</details>\n\n- [{ }] real\n",
-        "<details open><summary>s<!--</summary>\n- [ ] hidden\n-->\n</details>\n\n- [{ }] real\n",
         "<details open><summary>s<!--\n- [ ] hidden\n-->\n</details>\n\n- [{ }] real\n",
         // The alert body loses the indentation of a line that has no `>`.
         "> [!NOTE]\n    -\t[/] lazy text\n\n-\t[{/}] real\n",
@@ -24786,11 +24785,11 @@ fn md_task_toggle_leaves_text_a_pre_pass_turned_into_a_box() {
     }
     let last = "> [!NOTE]\n> -\t[{ }] real\n\n> [!TIP]\n    - [ ] lazy\n";
     checked += check_task_toggles(&root, last, true, &[Some(0), None]);
-    assert_eq!(checked, 13 * 2 * 2 + 2);
+    assert_eq!(checked, 12 * 2 * 2 + 2);
 }
 
 /// The body of a `<details>` written without blank lines is raw HTML in the file and Markdown on
-/// screen: its boxes are written. A summary holding a comment is refused, closed or not.
+/// screen: its boxes are written, after a comment too.
 #[test]
 fn md_task_toggle_writes_boxes_of_a_details_without_blank_lines() {
     let (_dir, root) = task_tmp("konoma_task_details");
@@ -24815,9 +24814,26 @@ fn md_task_toggle_writes_boxes_of_a_details_without_blank_lines() {
             checked += check_task_toggles(&root, &template, true, &[Some(0)]);
         }
     }
-    let commented = "<details open><summary>a<!-- c --></summary>\n- [ ] a\n</details>\n";
-    checked += check_task_toggles(&root, commented, true, &[None]);
-    assert_eq!(checked, 11 * 2 + 1);
+    for lf in [
+        "<details open><summary>a<!-- c --></summary>\n- [{ }] a\n</details>\n",
+        "<details open>\n<summary><!-- c --></summary>\n- [{ }] a\n</details>\n",
+        "<details open>\n<!-- c -->\n- [{ }] a\n</details>\n",
+        "<details open>\ntext <!-- c -->\n- [{ }] a\n</details>\n",
+    ] {
+        for template in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            checked += check_task_toggles(&root, &template, true, &[Some(0)]);
+        }
+    }
+    // The comment the summary leaves open is text of the summary: both boxes on screen are written.
+    let open_in_summary =
+        "<details open><summary>s<!--</summary>\n- [{ }] a\n-->\n</details>\n\n- [{ }] b\n";
+    for template in [
+        open_in_summary.to_string(),
+        open_in_summary.replace('\n', "\r\n"),
+    ] {
+        checked += check_task_toggles(&root, &template, true, &[Some(0), Some(1)]);
+    }
+    assert_eq!(checked, (11 + 4) * 2 + 2 * 2);
 }
 
 /// Shapes the preview does not draw as boxes today, asked of the check itself.
@@ -24892,49 +24908,51 @@ fn md_task_source_check_refuses_indented_code_in_an_item() {
     }
 }
 
-/// In a `<details>` without blank lines the file is raw HTML: a box is written only when the block
-/// up to it is nothing but text and whole ordinary tags.
+/// In a `<details>` without blank lines the body is read as the preview shows it, as Markdown:
+/// text an HTML reading of the file would take for a comment, raw text or an unfinished tag does not
+/// stop the box after it, and the toggle changes that box's state character only.
 #[test]
-fn md_task_source_check_refuses_boxes_in_open_raw_regions() {
+fn md_task_toggle_writes_details_boxes_after_html_looking_text() {
+    let (_dir, root) = task_tmp("konoma_task_html_text");
     let has_box = |src: &str| {
         let bracket = src.rfind("[ ]").unwrap();
         let line = src[..bracket].matches('\n').count();
         let off = bracket - src[..bracket].rfind('\n').map_or(0, |i| i + 1) + 1;
         super::md_tasks::source_has_task_box(src, true, (line, off, ' '))
     };
-    let mut checked = 0usize;
-    let mut failures = Vec::new();
-    let mut check = |lf: &str, want: bool| {
-        for src in [lf.to_string(), lf.replace('\n', "\r\n")] {
-            if has_box(&src) != want {
-                failures.push(format!("want {want}: {src:?}"));
-            }
-            checked += 1;
-        }
-    };
-    // The box after `text`: in the body, in a quote, in a nested `<details>` (either side of its
-    // opening) and after a summary.
-    let places = |text: &str| {
-        [
-            format!("<details>\ntext {text}\n- [ ] a\n</details>\n"),
-            format!("> <details>\n> text {text}\n> - [ ] a\n"),
-            format!("<details>\ntext {text}\n<details>\n- [ ] a\n"),
-            format!("<details>\n<details>\ntext {text}\n- [ ] a\n"),
-            format!("<details><summary>{text}</summary>\n- [ ] a\n"),
-        ]
-    };
-    // Comment-like constructs and raw text elements are refused even when closed.
-    let mut refused = [
+    let mut texts: Vec<String> = [
         "<!-- c -->",
         "<!---->",
         "<![CDATA[ c ]]>",
-        "<![cdata[ c ]]>",
         "<!DOCTYPE html>",
-        "<!x>",
-        "<! a",
-        "<!1",
         "<?php c ?>",
-        "<??>",
+        // Left open.
+        "<!--",
+        "<!-- a --> <!--",
+        "`a` <!--",
+        "<![cdata[",
+        "<!x",
+        "<! a",
+        "<?php",
+        "<script>",
+        "<style type=a>",
+        "<PRE>",
+        "<textarea\t>",
+        "<pre> </prex> </script>",
+        // `</` without a letter, and tags that do not end before the box.
+        "</ >",
+        "</>",
+        "<a",
+        "<a title=\"",
+        "<a title=\">\"",
+        "</b title=\">",
+        "<a x=\"y\"\"> <!-- \">",
+        // Text and whole tags.
+        "a < b",
+        "<b>bold</b>",
+        "<a title=\"> <!-- <pre>\">",
+        "<https://example.com/?q=1>",
+        "`Vec<String>`",
     ]
     .map(str::to_string)
     .to_vec();
@@ -24952,134 +24970,106 @@ fn md_task_source_check_refuses_boxes_in_open_raw_regions() {
         "plaintext",
         "template",
     ] {
-        let upper = name.to_ascii_uppercase();
-        refused.extend([
-            format!("<{name}>"),
-            format!("</{name}>"),
-            format!("<{upper} a=\"1\">c</{upper} >"),
-            format!("<{name}/>"),
-        ]);
+        texts.push(format!("<{name}>"));
     }
-    refused.extend(
-        [
-            // `</` without a letter is a comment to a browser.
-            "</ >",
-            "</ b>",
-            "</>",
-            "</1>",
-            // Tags that do not end before the box.
-            "<a",
-            "<a title=\"",
-            "<a title=\">\"",
-            "<a title='>' ",
-            "</a",
-            "</b title=\">",
-            "<b </b>",
-            // Quotes that a browser takes for something other than the start of a value.
-            "<a href=x=\"> <!-- \">",
-            "<a =\"> <!-- \">",
-            "<a x==\"> <!-- \">",
-            "<a x=y\"> <!-- \">",
-            "<a x=\"y\"\"> <!-- \">",
-            "<a\"> <!-- \">",
-            "<a /=\"> <!-- \">",
-        ]
-        .map(str::to_string),
-    );
-    for text in &refused {
-        for src in places(text) {
-            check(&src, false);
+    let (mut toggled, mut asked) = (0usize, 0usize);
+    for text in &texts {
+        // On screen: after the text in the body, and after a summary holding it.
+        for lf in [
+            format!("<details open>\ntext {text}\n- [{{ }}] a\n</details>\n"),
+            format!("<details open><summary>{text}</summary>\n- [{{ }}] a\n</details>\n"),
+        ] {
+            for template in [lf.clone(), lf.replace('\n', "\r\n")] {
+                toggled += check_task_toggles(&root, &template, true, &[Some(0)]);
+            }
+        }
+        // Not drawn as boxes by the preview today: in a quote and in a nested `<details>`.
+        for lf in [
+            format!("> <details>\n> text {text}\n> - [ ] a\n"),
+            format!("<details>\ntext {text}\n<details>\n- [ ] a\n"),
+            format!("<details>\n<details>\ntext {text}\n- [ ] a\n"),
+        ] {
+            for src in [lf.clone(), lf.replace('\n', "\r\n")] {
+                assert!(has_box(&src), "{src:?}");
+                asked += 1;
+            }
         }
     }
-    // Text and whole ordinary tags.
-    let written = [
-        "a < b",
-        "a <= b, <3, <[x], <-",
-        "< ?",
-        "<b>bold</b>",
-        "<a href=\"x\">l</a>",
-        "<a href='x' >l</a >",
-        "<a href=x?a=1>l</a>",
-        "<a x = \"1\"y=\"2\">",
-        "<img src=\"y\">",
-        "<br/>",
-        "<br />",
-        "<input disabled>",
-        "<a title=\"> <!-- <pre>\">",
-        "</b title=\"> <!--\">",
-        "<preview> <styles> <titles>",
-        "<https://example.com/?q=1>",
-        "`Vec<String>`",
-        "`<br>`",
+    assert_eq!(texts.len(), 29 + 12, "shapes");
+    assert_eq!((toggled, asked), (41 * 2 * 2, 41 * 3 * 2));
+
+    let on_screen = [
+        // Code before the box.
+        "<details open>\n`<!--` and `<pre>`\n- [{ }] a\n</details>\n",
+        "<details open>\n```\n<!--\n<script>\n<!DOCTYPE\n<?php\n```\n- [{ }] a\n</details>\n",
+        "<details open>\ntext\n~~~\n<![CDATA[\n~~~\n- [{ }] a\n</details>\n",
+        "<details open>\n`Vec<T`\n- [{ }] a\n</details>\n",
+        "<details open><summary>s</summary>    <!--\n- [{ }] a\n-->\n</details>\n",
+        // Quote markers and line breaks inside what looks like a tag.
+        "<details open>\n> <div\n> title=\"\n- [{ }] a\n</details>\n",
+        "<details open>\n> > <b\n> > title=\"\n- [{ }] a\n</details>\n",
+        "<details open>\n- > <b\n  >title=\"\n- [{ }] a\n</details>\n",
+        "<details open><summary><pre></summary>\n- [{ }] a\n</details>\n",
     ];
-    for text in written {
-        for src in places(text) {
-            check(&src, true);
+    let mut checked = 0usize;
+    for lf in on_screen {
+        for template in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            checked += check_task_toggles(&root, &template, true, &[Some(0)]);
         }
     }
-    let others_written = [
-        "<details>\n```\nVec<String>\n<br>\n```\n- [ ] a\n</details>\n",
-        "<details>\n> <details>\n> `<br>`\n> - [ ] a\n",
-        // A quote marker inside a quoted value changes nothing.
-        "<details>\n> <a title=\"x\n> y\">\n- [ ] a\n",
-        "<details\nopen\n>\n- [ ] a\n",
+    assert_eq!(checked, 9 * 2);
+    for lf in [
+        "<details\nopen\n>\n- [ ] a\n</details>\n",
+        "<details>\n<details>\n`<textarea>`\n- [ ] a\n",
+        "<details>\n> <details>\n> `<!--`\n> - [ ] a\n",
+        "<details>\n- <details>\n  ```\n  <!--\n  ```\n  - [ ] a\n",
         // Outside a `<details>` the parser's reading stands.
         "text <!--\n- [ ] a\n-->\n",
         "text <a title=\"\n- [ ] a\n\">\n",
-    ];
-    for lf in others_written {
-        check(lf, true);
+    ] {
+        for src in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            assert!(has_box(&src), "{src:?}");
+        }
     }
-    let others_refused = [
-        "<details open>\n<summary>s</summary>\ntext <textarea title=\"</textarea>\">\n- [ ] a\n</textarea>\n</details>\n",
-        "<details open>\n<summary>s</summary>\ntext <a title=\"\n- [ ] a\n\">\n</details>\n",
-        // Code of the re-reading is raw HTML in the file: no exemption.
-        "<details>\n`<!--` and `<pre>`\n- [ ] a\n</details>\n",
-        "<details>\n```\n<!--\n<script>\n```\n- [ ] a\n</details>\n",
-        "<details>\ntext\n~~~\n<![CDATA[\n~~~\n- [ ] a\n</details>\n",
-        "<details>\n<details>\n`<textarea>`\n- [ ] a\n",
-        "<details>\n`<!DOCTYPE` and `<?php`\n- [ ] a\n",
-        "<details>\n```\n<!DOCTYPE\n<?php\n```\n- [ ] a\n",
-        "<details>\n> <details>\n> `<!--`\n> - [ ] a\n",
-        "<details>\n- <details>\n  ```\n  <!--\n  ```\n  - [ ] a\n",
-        "<details>\n`Vec<T`\n- [ ] a\n",
-        "<details><summary>s</summary>    <!--\n- [ ] a\n-->\n",
-        // A quote marker would end the tag in the raw block, not in the quote.
-        "<details>\n> <div\n> title=\"\n- [ ] a\n",
-        "<details>\n> > <b\n> > title=\"\n- [ ] a\n",
-        "<details>\n- > <b\n  >title=\"\n- [ ] a\n",
-        "<details><summary><pre>s</pre></summary>\n- [ ] a\n",
-        "<details><summary><pre></summary>\n- [ ] a\n",
-    ];
-    for lf in others_refused {
-        check(lf, false);
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-    assert_eq!(
-        (refused.len(), written.len()),
-        (10 + 12 * 4 + 18, 18),
-        "shapes"
-    );
-    assert_eq!(
-        checked,
-        ((refused.len() + written.len()) * 5 + others_written.len() + others_refused.len()) * 2
-    );
 }
 
-/// An attribute value that swallows a box: the toggle leaves every byte of the file.
+/// Where an HTML reading of the file would put the box in an attribute value or in content a browser
+/// does not show, the toggle still changes that box's state character and nothing else.
 #[test]
-fn md_task_toggle_leaves_a_box_inside_an_open_tag_of_a_details() {
-    let (_dir, root) = task_tmp("konoma_task_open_tag");
+fn md_task_toggle_in_details_changes_only_the_state_char_html_would_hide() {
+    let (_dir, root) = task_tmp("konoma_task_html_hidden");
     let mut checked = 0usize;
     for lf in [
+        "<div title=\"\n\n<details open>\n<summary>s</summary>\n- [{ }] attr\n</details>\n\n\"></div>\n",
+        "<details open>\n<summary>s</summary>\ntext <div hidden>\n- [{ }] hidden\n</div>\n</details>\n",
         "<details open>\n<summary>s</summary>\ntext <textarea title=\"</textarea>\">\n- [{ }] hidden\n</textarea>\n</details>\n",
         "<details open>\n<summary>s</summary>\ntext <a title=\"\n- [{ }] hidden\n\">\n</details>\n",
     ] {
         for template in [lf.to_string(), lf.replace('\n', "\r\n")] {
-            checked += check_task_toggles(&root, &template, true, &[None]);
+            checked += check_task_toggles(&root, &template, true, &[Some(0)]);
         }
     }
-    assert_eq!(checked, 4);
+    assert_eq!(checked, 4 * 2);
+}
+
+/// Inside a `<details>`, what only looks like a box in a code block or a code span is not one: the
+/// toggle goes to the real box.
+#[test]
+fn md_task_toggle_never_writes_into_code_of_a_details() {
+    let (_dir, root) = task_tmp("konoma_task_details_code");
+    let mut checked = 0usize;
+    for lf in [
+        "<details open>\n```\n- [ ] code\n```\n- [{ }] real\n</details>\n",
+        "<details open>\n~~~\n- [ ] code\n~~~\n- [{ }] real\n</details>\n",
+        "<details open>\ntext\n\n    - [ ] code\n\n- [{ }] real\n</details>\n",
+        "<details open>\n    - [ ] code\n- [{ }] real\n</details>\n",
+        "<details open>\n`- [ ] span`\n- [{ }] real\n</details>\n",
+    ] {
+        for template in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            checked += check_task_toggles(&root, &template, true, &[Some(0)]);
+        }
+    }
+    assert_eq!(checked, 5 * 2);
 }
 
 /// Many summaries, openings, tags or bullets in a row cost time in proportion to their length.
