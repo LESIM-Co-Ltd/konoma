@@ -24767,9 +24767,6 @@ fn md_task_toggle_leaves_text_a_pre_pass_turned_into_a_box() {
         "<pre>\n</pre<sup></sup>>\n- [ ] hidden\n</pre>\n\n- [{ }] real\n",
         "<details open>\n<!--\n--<sup></sup>>\n- [ ] hidden\n-->\n</details>\n\n- [{ }] real\n",
         "<details open>\n<pre>\n</pre<sup></sup>>\n- [ ] hidden\n</pre>\n</details>\n\n- [{ }] real\n",
-        // Comments around the summary of a `<details>`.
-        "<details open><summary>s</summary><!--\n- [ ] hidden\n-->\n</details>\n\n- [{ }] real\n",
-        "<details open><summary>s<!--\n- [ ] hidden\n-->\n</details>\n\n- [{ }] real\n",
         // The alert body loses the indentation of a line that has no `>`.
         "> [!NOTE]\n    -\t[/] lazy text\n\n-\t[{/}] real\n",
         "> [!NOTE]\n    -\t[ ] lazy\n\n- [{ }] real\n",
@@ -24785,7 +24782,19 @@ fn md_task_toggle_leaves_text_a_pre_pass_turned_into_a_box() {
     }
     let last = "> [!NOTE]\n> -\t[{ }] real\n\n> [!TIP]\n    - [ ] lazy\n";
     checked += check_task_toggles(&root, last, true, &[Some(0), None]);
-    assert_eq!(checked, 12 * 2 * 2 + 2);
+    assert_eq!(checked, 10 * 2 * 2 + 2);
+    // What stands on the opening line is not in the body the preview draws: a comment opened
+    // there does not reach the box drawn under it.
+    let mut opening = 0usize;
+    for lf in [
+        "<details open><summary>s</summary><!--\n- [{ }] a\n-->\n</details>\n\n- [{ }] real\n",
+        "<details open><summary>s<!--\n- [{ }] a\n-->\n</details>\n\n- [{ }] real\n",
+    ] {
+        for template in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            opening += check_task_toggles(&root, &template, true, &[Some(0), Some(1)]);
+        }
+    }
+    assert_eq!(opening, 2 * 2 * 2);
 }
 
 /// The body of a `<details>` written without blank lines is raw HTML in the file and Markdown on
@@ -24845,30 +24854,44 @@ fn md_task_source_check_reads_details_openings_only() {
         let off = bracket - src[..bracket].rfind('\n').map_or(0, |i| i + 1) + 1;
         super::md_tasks::task_box_reading(src, true, (line, off, ' ')).is_some()
     };
-    let item = "- [ ] a\n";
-    let nested = |levels: usize| format!("{}{item}", "<details>\ntext\n".repeat(levels));
+    // `levels` bodies, each holding the next one in a quote.
+    let nested = |levels: usize| {
+        let quote = |n: usize| "> ".repeat(n);
+        let mut src: String = (0..levels)
+            .map(|n| format!("{}<details>\n", quote(n)))
+            .collect();
+        src += &format!("{}- [ ] a\n", quote(levels - 1));
+        for n in (0..levels).rev() {
+            src += &format!("{}</details>\n", quote(n));
+        }
+        src
+    };
     for src in [
-        "<details>\n<details>\n- [ ] a\n</details>\n</details>\n".to_string(),
-        "<details><details>\n- [ ] a\n</details></details>\n".to_string(),
-        "<details>\n<summary>o</summary>\n<details>\n<summary>i</summary>\n- [ ] a\n".to_string(),
+        "<details>\n- [ ] a\n</details>\n".to_string(),
+        "<details>\n<summary>s</summary>\n- [ ] a\n</details>".to_string(),
         "> <details>\n> <summary>s</summary>\n> - [ ] a\n> </details>\n".to_string(),
         "> - <details>\r\n>   - [ ] a\r\n>   </details>\r\n".to_string(),
-        // Openings in a row are passed over together, however many.
-        format!("{}{item}", "<details>\n".repeat(70)),
+        nested(2),
         nested(64),
     ] {
         assert!(has_box(&src), "{src:?}");
     }
     for src in [
+        // No body as the renderer draws one: unclosed, nested, followed by more of the block.
+        "<details>\n- [ ] a\n".to_string(),
+        "<details>\n<details>\n- [ ] a\n</details>\n</details>\n".to_string(),
+        "<details>\n</details>\n- [ ] a\n".to_string(),
+        "<details>\n- [ ] a\n</details>\ntext\n".to_string(),
+        "<details>\n    </details>\n- [ ] a\n</details>\n".to_string(),
+        // The opening line is not part of the body.
+        "<details>- [ ] a\n</details>\n".to_string(),
         "<div>\n- [ ] a\n</div>\n".to_string(),
-        "<detailsx>\n- [ ] a\n".to_string(),
-        "<details x\n- [ ] a\n".to_string(),
-        "<details title=\">\n- [ ] a\n\">\n</details>\n".to_string(),
-        "<!--\n<details>\n- [ ] a\n-->\n".to_string(),
-        "<details>\n<!--\n- [ ] a\n-->\n".to_string(),
-        "<details>\n    - [ ] a\n".to_string(),
-        "<details>\ntext - [ ] a\n".to_string(),
-        "<details>\n- `[ ]` a\n".to_string(),
+        "<detailsx>\n- [ ] a\n</details>\n".to_string(),
+        "<!--\n<details>\n- [ ] a\n</details>\n-->\n".to_string(),
+        "<details>\n<!--\n- [ ] a\n-->\n</details>\n".to_string(),
+        "<details>\n    - [ ] a\n</details>\n".to_string(),
+        "<details>\ntext - [ ] a\n</details>\n".to_string(),
+        "<details>\n- `[ ]` a\n</details>\n".to_string(),
         nested(65),
     ] {
         assert!(!has_box(&src), "{src:?}");
@@ -24972,7 +24995,7 @@ fn md_task_toggle_writes_details_boxes_after_html_looking_text() {
     ] {
         texts.push(format!("<{name}>"));
     }
-    let (mut toggled, mut asked) = (0usize, 0usize);
+    let mut toggled = 0usize;
     for text in &texts {
         // On screen: after the text in the body, and after a summary holding it.
         for lf in [
@@ -24983,20 +25006,20 @@ fn md_task_toggle_writes_details_boxes_after_html_looking_text() {
                 toggled += check_task_toggles(&root, &template, true, &[Some(0)]);
             }
         }
-        // Not drawn as boxes by the preview today: in a quote and in a nested `<details>`.
+        // In an alert and in a list item.
         for lf in [
-            format!("> <details>\n> text {text}\n> - [ ] a\n"),
-            format!("<details>\ntext {text}\n<details>\n- [ ] a\n"),
-            format!("<details>\n<details>\ntext {text}\n- [ ] a\n"),
+            format!(
+                "> [!NOTE]\n> t\n>\n> <details open>\n> text {text}\n> - [{{ }}] a\n> </details>\n"
+            ),
+            format!("- <details open>\n  text {text}\n  - [{{ }}] a\n  </details>\n"),
         ] {
-            for src in [lf.clone(), lf.replace('\n', "\r\n")] {
-                assert!(has_box(&src), "{src:?}");
-                asked += 1;
+            for template in [lf.clone(), lf.replace('\n', "\r\n")] {
+                toggled += check_task_toggles(&root, &template, true, &[Some(0)]);
             }
         }
     }
     assert_eq!(texts.len(), 29 + 12, "shapes");
-    assert_eq!((toggled, asked), (41 * 2 * 2, 41 * 3 * 2));
+    assert_eq!(toggled, 41 * 4 * 2);
 
     let on_screen = [
         // Code before the box.
@@ -25019,10 +25042,7 @@ fn md_task_toggle_writes_details_boxes_after_html_looking_text() {
     }
     assert_eq!(checked, 9 * 2);
     for lf in [
-        "<details\nopen\n>\n- [ ] a\n</details>\n",
-        "<details>\n<details>\n`<textarea>`\n- [ ] a\n",
-        "<details>\n> <details>\n> `<!--`\n> - [ ] a\n",
-        "<details>\n- <details>\n  ```\n  <!--\n  ```\n  - [ ] a\n",
+        "<details>\n> <details>\n> `<!--`\n> - [ ] a\n> </details>\n</details>\n",
         // Outside a `<details>` the parser's reading stands.
         "text <!--\n- [ ] a\n-->\n",
         "text <a title=\"\n- [ ] a\n\">\n",
@@ -25076,12 +25096,19 @@ fn md_task_toggle_never_writes_into_code_of_a_details() {
 #[test]
 fn md_task_source_check_stays_linear() {
     let n = 16_000;
+    let details = |body: String| format!("<details>\n{body}\n</details>\n");
     let shapes = [
-        format!("<details>{}\n- [ ] a\n", "<summary>s</summary>".repeat(n)),
-        format!("{}- [ ] a\n", "<details>\n".repeat(n)),
-        format!("<details>\n{}\n- [ ] a\n", "<b>".repeat(n)),
-        format!("<details>\n{}\n- [ ] a\n", "`<` ".repeat(n)),
+        format!(
+            "<details>{}\n- [ ] a\n</details>\n",
+            "<summary>s</summary>".repeat(n)
+        ),
+        details(format!("{}- [ ] a", "text\n".repeat(n))),
+        details(format!("{}\n- [ ] a", "<b>".repeat(n))),
+        details(format!("{}\n- [ ] a", "`<` ".repeat(n))),
         format!("{}[ ] a\n", "- ".repeat(n)),
+        // Deep nesting in a body: finding the body must not recurse into it.
+        details(format!("{}- [ ] a", "> ".repeat(n))),
+        details(format!("{}[ ] a", "- ".repeat(n))),
     ];
     for src in shapes {
         let bracket = src.rfind("[ ]").unwrap();
@@ -25209,4 +25236,78 @@ fn md_task_toggle_counts_columns_from_a_lone_cr() {
         super::md_tasks::task_box_reading(src, true, (0, off, ' ')),
         None
     );
+}
+
+/// What stands past the `</details>` of a body is read as the file has it, whatever the preview
+/// draws there: each input draws a box inside a comment of the file, and no byte changes.
+#[test]
+fn md_task_toggle_reads_nothing_again_past_the_closing_details() {
+    let (_dir, root) = task_tmp("konoma_task_past_close");
+    let comment =
+        "<br>\ntext <!--\n--<sup></sup>>\n<br><details open>\n- [ ] hidden\n</details>\n\n-->\n";
+    let mut checked = 0usize;
+    for lf in [
+        // An indented closing line.
+        format!("<details open>\ntext\n    </details>\n{comment}"),
+        // A closing tag on the line of the text, then one on its own line.
+        format!("<details open>\ntext </details>\n</details>\n{comment}"),
+        // Two closed `<details>` before the comment.
+        format!("<details open>\ntext\n</details>\n<details open>\ntext\n</details>\n{comment}"),
+    ] {
+        for template in [lf.clone(), lf.replace('\n', "\r\n")] {
+            checked += check_task_toggles(&root, &template, true, &[None]);
+        }
+    }
+    assert_eq!(checked, 3 * 2);
+    // The same in a quote, where the preview draws no box: the file's reading refuses it too.
+    let src: String = format!("<details open>\ntext\n    </details>\n{comment}")
+        .lines()
+        .map(|l| format!("> {l}\n"))
+        .collect();
+    let bracket = src.rfind("[ ]").unwrap();
+    let line = src[..bracket].matches('\n').count();
+    let off = bracket - src[..bracket].rfind('\n').unwrap();
+    assert_eq!(
+        super::md_tasks::task_box_reading(&src, true, (line, off, ' ')),
+        None
+    );
+}
+
+#[test]
+fn md_task_toggle_writes_a_body_of_a_details_followed_by_more() {
+    let (_dir, root) = task_tmp("konoma_task_body_then_more");
+    let mut checked = 0usize;
+    for lf in [
+        "<details open>\n- [{ }] a\n</details>\n\ntext\n",
+        "<details open><summary>s</summary>\n- [{ }] a\n</details>\n\n</details> text\n",
+        "> [!NOTE]\n> t\n>\n> <details open>\n> - [{ }] a\n> </details>\n>\n> text\n",
+        "<details open>\ntext\n</details>\n\n<details open>\n- [{ }] a\n</details>\n\ntext\n",
+    ] {
+        for template in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            checked += check_task_toggles(&root, &template, true, &[Some(0)]);
+        }
+    }
+    assert_eq!(checked, 4 * 2);
+}
+
+/// A lone CR ends the line of a marker with no text after it, so a custom state there is a box.
+#[test]
+fn md_custom_task_before_a_lone_cr_is_a_box() {
+    let (_dir, root) = task_tmp("konoma_task_custom_lone_cr");
+    let f = root.join("doc.md");
+    let src = "- [/]\r- [ ] following\n";
+    for (nth, after) in [
+        (0, "- [x]\r- [ ] following\n"),
+        (1, "- [/]\r- [/] following\n"),
+    ] {
+        let mut cfg = task_states_config();
+        cfg.ui.md_task_states = [" ", "/", "x"].map(String::from).to_vec();
+        std::fs::write(&f, src).unwrap();
+        let mut app = open_reparse_doc(&root, cfg);
+        let items = task_items(&app);
+        assert_eq!(items.len(), 2, "boxes on screen");
+        app.tab.focused_item = Some(items[nth]);
+        app.md_toggle_focused_task();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), after, "box {nth}");
+    }
 }

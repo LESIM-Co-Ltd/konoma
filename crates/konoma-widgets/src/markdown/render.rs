@@ -5706,8 +5706,9 @@ fn render_item(
     // `(state, byte offset of the state character in `src`)`.
     let custom_task = if task.is_none() {
         let marker = item_marker_at(src, item_src_start);
-        // Without its line ending: a `\r` would not count as the end of a text-less marker.
-        let first_line = src[marker..].lines().next().unwrap_or("");
+        // Without its line ending, which a lone CR is too: a `\r` would not count as the end of a
+        // text-less marker.
+        let first_line = src[marker..].split(['\n', '\r']).next().unwrap_or("");
         task_prefix_state(first_line, w.tasks).map(|(state, off)| (state, marker + off))
     } else {
         None

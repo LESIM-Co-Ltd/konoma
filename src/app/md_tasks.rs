@@ -6,6 +6,7 @@
 use super::md_render::front_matter_lines;
 use super::*;
 use crate::preview::markdown::{is_task_space, is_task_state, normalize_task_state};
+use konoma_markdown_core::model::{BlockKind, Doc};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
 impl App {
@@ -222,11 +223,12 @@ const MAX_DETAILS_DEPTH: usize = 64;
 /// holds, as pulldown-cmark reads the bytes with the preview's parser options, and the only blocks
 /// around it are quotes, lists, items and paragraphs. The one exception is the body
 /// of a `<details>` written without blank lines, which is raw HTML in the file and which the
-/// preview reads as Markdown: what follows the opening tags is read again by the same rule. The
-/// guarantee is that a write changes only the state character of the box selected on screen;
+/// preview reads as Markdown: that body, as far as the renderer's block model says it reaches
+/// (`details_body`), is read again by the same rule, and nothing outside it. The guarantee is that a write changes only the state character of the box selected on screen;
 /// whether an HTML reading of the file would take that byte for an attribute value or hidden
 /// content is not judged.
-/// Works from the event stream alone (no tree, no recursion), so nesting depth costs no stack.
+/// The texts read here come from the event stream alone (no tree, no recursion), so nesting depth
+/// costs no stack.
 pub(super) fn task_box_reading(
     src: &str,
     front_matter: bool,
@@ -245,9 +247,8 @@ pub(super) fn task_box_reading(
             ReadAt::Other => return None,
             ReadAt::Html(block) => block,
         };
-        let (body, inside) = block.after_details_tags(at)?;
-        let rest = block.text.get(body..)?;
-        text = std::borrow::Cow::Owned(rest.to_string());
+        let (body, inside) = block.details_body(at)?;
+        text = std::borrow::Cow::Owned(block.text.get(body)?.to_string());
         at = inside;
     }
     None
@@ -365,100 +366,28 @@ impl HtmlText {
         self.text.push_str(piece);
     }
 
-    /// For a block that opens with `<details>`: where what follows its opening tags (and
-    /// summaries) begins, and where the byte at `at` of the parsed text stands in that. `None` for
-    /// any other block, for tags that cannot be read for certain, and when `at` is within the tags
-    /// themselves.
-    fn after_details_tags(&self, at: usize) -> Option<(usize, usize)> {
-        let body = details_body_start(&self.text)?;
+    /// The body of the `<details>` this block is, as the renderer draws it, and where the byte at
+    /// `at` of the parsed text stands in that body. The range is the block model's own
+    /// `glued_body`, the one the renderer parses again. `None` when the model sees no such body
+    /// here, and when `at` is outside it (in the tags, or past the closing one).
+    ///
+    /// `Doc::parse` recurses with nesting, but what it is given here is the content of one HTML
+    /// block, which reads as that one HTML block again: its tree is a single leaf.
+    fn details_body(&self, at: usize) -> Option<(std::ops::Range<usize>, usize)> {
+        let doc = Doc::parse(&self.text);
+        let BlockKind::Details {
+            glued_body: Some(body),
+            ..
+        } = &doc.blocks.first()?.kind
+        else {
+            return None;
+        };
         let &(here, from, _) = self
             .pieces
             .iter()
             .find(|&&(_, from, len)| (from..from + len).contains(&at))?;
-        let inside = (here + (at - from)).checked_sub(body)?;
-        Some((body, inside))
+        let here = here + (at - from);
+        body.contains(&here)
+            .then(|| (body.clone(), here - body.start))
     }
-}
-
-/// Where the body begins in a block that starts with `<details …>`: after that tag and any further
-/// `<details …>` tags and `<summary>…</summary>` elements that follow it with only whitespace in
-/// between.
-fn details_body_start(block: &str) -> Option<usize> {
-    let skip_space = |from: usize| block.len() - block[from..].trim_start().len();
-    let mut end = open_tag_end(block, skip_space(0), "details")?;
-    loop {
-        let next = skip_space(end);
-        if starts_tag(&block[next..], "details") {
-            end = open_tag_end(block, next, "details")?;
-        } else if starts_tag(&block[next..], "summary") {
-            let inner = open_tag_end(block, next, "summary")?;
-            // Reads only as far as the closer, so that many summaries stay linear.
-            let (close, _) = block[inner..].match_indices("</").find(|&(i, _)| {
-                block
-                    .as_bytes()
-                    .get(inner + i + 2..inner + i + 10)
-                    .is_some_and(|name| name.eq_ignore_ascii_case(b"summary>"))
-            })?;
-            end = inner + close + "</summary>".len();
-        } else {
-            return Some(end);
-        }
-    }
-}
-
-/// Whether `s` starts with an opening tag of that name (any case).
-fn starts_tag(s: &str, name: &str) -> bool {
-    let bytes = s.as_bytes();
-    bytes.first() == Some(&b'<')
-        && bytes
-            .get(1..=name.len())
-            .is_some_and(|n| n.eq_ignore_ascii_case(name.as_bytes()))
-        && bytes
-            .get(name.len() + 1)
-            .is_none_or(|&c| c.is_ascii_whitespace() || matches!(c, b'>' | b'/'))
-}
-
-/// The byte after the `>` of the opening tag `name` at `from`. `None` when there is no such tag or
-/// it is not plainly well formed.
-fn open_tag_end(block: &str, from: usize, name: &str) -> Option<usize> {
-    if !starts_tag(block.get(from..)?, name) {
-        return None;
-    }
-    tag_end(block, from + 1 + name.len())
-}
-
-/// The byte after the `>` that ends a tag whose name ends at `from`, splitting attributes as a
-/// browser does: a quote opens a value only right after `name=`, and a `>` inside it does not end
-/// the tag. `None` for a quote or `<` anywhere else, or no end.
-fn tag_end(text: &str, from: usize) -> Option<usize> {
-    #[derive(Clone, Copy)]
-    enum Part {
-        Gap,
-        Name,
-        AfterName,
-        Equals,
-        Unquoted,
-        Quoted(u8),
-    }
-    let mut part = Part::Gap;
-    for (i, &c) in text.as_bytes().iter().enumerate().skip(from) {
-        let space = c.is_ascii_whitespace();
-        part = match (part, c) {
-            (Part::Quoted(q), c) if c == q => Part::Gap,
-            (Part::Quoted(q), _) => Part::Quoted(q),
-            (_, b'>') => return Some(i + 1),
-            (Part::Equals, b'"' | b'\'') => Part::Quoted(c),
-            (_, b'"' | b'\'' | b'<') => return None,
-            (Part::Equals, _) if space => Part::Equals,
-            (Part::Equals, _) => Part::Unquoted,
-            (Part::Unquoted, _) if space => Part::Gap,
-            (Part::Unquoted, _) => Part::Unquoted,
-            (Part::Name | Part::AfterName, b'=') => Part::Equals,
-            (Part::Name | Part::AfterName, _) if space => Part::AfterName,
-            (Part::Gap, _) if space => Part::Gap,
-            (_, b'/') => Part::Gap,
-            _ => Part::Name,
-        };
-    }
-    None
 }
