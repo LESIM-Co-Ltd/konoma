@@ -6,6 +6,10 @@ All notable changes to konoma are documented in this file. The format is based o
 
 ## [Unreleased]
 
+## [0.32.1] - 2026-12-01
+
+### Changed
+
 - `THIRD-PARTY-LICENSES.md` now also carries notices for material inside dependencies that the crate license list does not describe (among others libgit2 and the code bundled with it, the PDF renderer's fonts, character maps and color profiles, Unicode data, the Wayland protocols, the syntax definitions and themes, and the KaTeX and gemoji material), and the release archives now include the file. It is regenerated with `sh licenses/third-party-licenses.sh`.
 - `THIRD-PARTY-LICENSES.md` now carries the copyright and license notices for the code in `konoma-mermaid-core` that is ported from or reproduces `dagre.js`, `graphlib`, `dagre-d3-es`, `d3-shape`, `mermaid` and `d3-sankey`, and includes the OFL 1.1 text and copyright notice of the embedded KaTeX fonts.
 - konoma now depends on the split plugin and core crates (`konoma-table`, `konoma-code`, `konoma-markdown`, `konoma-mermaid`, `konoma-math`, `konoma-media`, `konoma-office`, `konoma-vcs` and their `*-core` crates) by their crates.io version, and their sources are removed from this repository.
@@ -3071,7 +3075,8 @@ Initial release.
 - Tabs, path copy, a fully configurable keymap with conflict detection, and an
   optional quit-confirmation dialog.
 
-[Unreleased]: https://github.com/LESIM-Co-Ltd/konoma/compare/v0.32.0...HEAD
+[Unreleased]: https://github.com/LESIM-Co-Ltd/konoma/compare/v0.32.1...HEAD
+[0.32.1]: https://github.com/LESIM-Co-Ltd/konoma/compare/v0.32.0...v0.32.1
 [0.32.0]: https://github.com/LESIM-Co-Ltd/konoma/compare/v0.31.2...v0.32.0
 [0.31.2]: https://github.com/LESIM-Co-Ltd/konoma/compare/v0.31.1...v0.31.2
 [0.31.1]: https://github.com/LESIM-Co-Ltd/konoma/compare/v0.31.0...v0.31.1

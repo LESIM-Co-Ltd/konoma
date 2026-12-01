@@ -1720,7 +1720,7 @@ dependencies = [
 
 [[package]]
 name = "konoma"
-version = "0.32.0"
+version = "0.32.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1988,7 +1988,7 @@ dependencies = [
 
 [[package]]
 name = "konoma-plugin"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crossterm",
  "globset",
@@ -2109,7 +2109,7 @@ dependencies = [
 
 [[package]]
 name = "konoma-widgets"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "crossterm",
