@@ -1679,6 +1679,8 @@ struct MdCache {
     /// real file, not of `pre_src` — prove that the checkbox it is about to write is the one the
     /// reader is looking at. See `crate::preview::markdown::LineOrigin`.
     pre_origin: crate::preview::markdown::LineOrigin,
+    /// Lines of front matter taken off above the body `pre_origin` counts, in the text drawn.
+    body_line_offset: usize,
     /// Change-gutter marks for an **ordinary** decorated Markdown preview against its committed
     /// state (`docs/FEATURE-MD-RENDERED-DIFF.md` §3 — the same presentation the diff's own
     /// `preview` representation shows, but reached by opening the file normally rather than
@@ -1894,6 +1896,8 @@ struct DecoratedMarkdown {
     pre_src: String,
     /// Per line of `pre_src`, the body line it came from — see `MdCache::pre_origin`.
     pre_origin: crate::preview::markdown::LineOrigin,
+    /// See `MdCache::body_line_offset`.
+    body_line_offset: usize,
     /// The render pass's own record of what it drew, straight from the same parse it rendered from:
     /// every code block's already-resolved source text (`y c`) and every task checkbox's `(state,
     /// byte offset into pre_src)` (the checkbox toggle), both in document order. Kept as the struct

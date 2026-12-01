@@ -38,7 +38,9 @@ as real pixels).
   character is written back to the file — verified against the file on disk
   first, so it never clobbers a concurrent edit (e.g. by an AI agent). The
   states cycle through `ui.md_task_states` (default `[ ]` ⇄ `[x]`; add a
-  custom in-progress state like `[/]` if you like).
+  custom in-progress state like `[/]` if you like). At the start of a bullet
+  item a configured custom state is always a checkbox, even if a `[/]: url`
+  reference definition exists; write `[/][]` for a link there.
 - **Mermaid diagrams**: ```` ```mermaid ```` fences render inline as real
   images — laid out and rasterized fully in-process (no browser or Node),
   dark-themed with a transparent background so they blend into the terminal.

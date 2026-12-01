@@ -100,7 +100,8 @@ A horizontal rule (`---`) becomes a full-width line:
 
 Checkboxes are interactive: `Tab` to focus (same cycle as links), then `Enter`
 toggles it — written back to this file. `[ui] md_task_states` can cycle custom states like
-`[" ", "/", "x"]` (shown as `[/]` in brackets).
+`[" ", "/", "x"]` (shown as `[/]` in brackets). At the start of a bullet item such a state is
+always a checkbox, even if a `[/]: url` definition exists; write `[/][]` for a link there.
 
 ## HTML blocks
 

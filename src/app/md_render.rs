@@ -254,7 +254,7 @@ impl App {
         } else {
             decorated
         };
-        let (lines, targets) = match cache_source {
+        let (mut lines, targets) = match cache_source {
             // The shared diff adapter already ran the post-pass, including math columns.
             MdCacheSource::Diff => (decorated.lines, Vec::new()),
             MdCacheSource::File => konoma_plugin::document_render::postprocess(
@@ -293,6 +293,9 @@ impl App {
                 items
             }
         };
+        // The items now hold each checkbox's source position; the record numbers the markers
+        // carried must not reach the terminal.
+        crate::preview::markdown::strip_task_records(&mut lines);
         let anchors = compute_md_anchors_with_math(&lines, &decorated.images);
         // `lines` was rendered at `render_width` (1 narrower than `width` when `gutter_active` —
         // see this function's own doc comment above). `max_line_cols` measures those lines as
@@ -372,6 +375,7 @@ impl App {
             details_states: crate::preview::markdown::current_details_states(),
             pre_src: decorated.pre_src,
             pre_origin: decorated.pre_origin,
+            body_line_offset: decorated.body_line_offset,
             preview_gutter_marks,
             diff_marks,
             source: cache_source,
@@ -426,6 +430,7 @@ impl App {
             details_states: Vec::new(),
             pre_src: String::new(),
             pre_origin: crate::preview::markdown::identity_origin(""),
+            body_line_offset: 0,
             preview_gutter_marks: Vec::new(),
             diff_marks: Vec::new(),
             source: MdCacheSource::Diff,
@@ -803,6 +808,7 @@ impl App {
                     src_lines: body.src_lines,
                     pre_src: body.pre_src,
                     pre_origin: Vec::new(),
+                    body_line_offset: 0,
                     extras: crate::preview::markdown::MdRenderExtras::default(),
                     diff_marks: body.diff_marks,
                 }
@@ -850,6 +856,7 @@ impl App {
                     src_lines: 0,
                     pre_src: String::new(),
                     pre_origin: Vec::new(),
+                    body_line_offset: 0,
                     extras: crate::preview::markdown::MdRenderExtras::default(),
                     diff_marks: Vec::new(),
                 }
@@ -863,6 +870,7 @@ impl App {
                 // How the document is drawn: the options its plugin returned with it. The one
                 // shared renderer (also the standalone app's) does the preprocessing and drawing.
                 let opts = self.doc_options();
+                let body_line_offset = front_matter_lines(&src, opts.front_matter);
                 let r = konoma_plugin::document_render::render_document(
                     &src,
                     &opts,
@@ -892,6 +900,7 @@ impl App {
                     src_lines,
                     pre_src: r.pre_src,
                     pre_origin: r.pre_origin,
+                    body_line_offset,
                     // `y c`/the checkbox toggle read a focused item's source straight off this
                     // list, by ordinal, with no re-scan — see `MdRenderExtras`'s own doc comment.
                     extras: r.extras,
@@ -907,6 +916,7 @@ impl App {
                 src_lines,
                 pre_src: String::new(),
                 pre_origin: Vec::new(),
+                body_line_offset: 0,
                 extras: crate::preview::markdown::MdRenderExtras::default(),
                 diff_marks: Vec::new(),
             },
@@ -920,6 +930,7 @@ impl App {
                 src_lines,
                 pre_src: String::new(),
                 pre_origin: Vec::new(),
+                body_line_offset: 0,
                 extras: crate::preview::markdown::MdRenderExtras::default(),
                 diff_marks: Vec::new(),
             },
@@ -932,6 +943,7 @@ impl App {
                 src_lines,
                 pre_src: String::new(),
                 pre_origin: Vec::new(),
+                body_line_offset: 0,
                 extras: crate::preview::markdown::MdRenderExtras::default(),
                 diff_marks: Vec::new(),
             },
@@ -944,3 +956,19 @@ impl App {
 /// applies the rule the app applies rather than a hand-copied mirror.
 #[cfg(test)]
 pub(super) use konoma_plugin::document_render::details_default_open;
+
+/// How many lines at the top of `text` are front matter, by the same rule the renderer strips it
+/// with (0 with none, or the setting off). Counted against the body's `split`, since the body keeps
+/// blank lines at its end that `lines` would not count.
+pub(super) fn front_matter_lines(text: &str, enabled: bool) -> usize {
+    if !enabled {
+        return 0;
+    }
+    match crate::preview::markdown::strip_front_matter(text) {
+        (Some(_), body) => text
+            .lines()
+            .count()
+            .saturating_sub(body.split('\n').count()),
+        (None, _) => 0,
+    }
+}

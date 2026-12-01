@@ -77,11 +77,8 @@ pub struct TextContent {
 /// already-in-memory buffer, returning the resulting prefix as lines and whether either cap fired.
 /// `load()` itself calls this (after its own streaming byte-cap read, so the byte branch here is a
 /// no-op for it) so the two never drift. It also lets a caller that already holds the **full** file
-/// content mirror the exact prefix the render pipeline used, without re-deriving `MAX_BYTES`/
-/// `MAX_LINES` itself — the Markdown checkbox/code-block source scanners (`app/md_tasks.rs`,
-/// `app/md_items.rs`) need this: they must count only what is actually on screen, or a document
-/// larger than the preview caps disagrees with the renderer on how many items exist and every
-/// toggle/copy in the document is refused (a safe fallback, principle #3), even ones fully on screen.
+/// content mirror the exact prefix a preview shows, without re-deriving `MAX_BYTES`/`MAX_LINES`
+/// itself (the rendered diff does, for its committed side).
 /// Byte-slicing is done on the raw bytes (never on an already-decoded `&str`), so a cut that lands
 /// mid-character is safe — `from_utf8_lossy` turns it into a trailing replacement character instead
 /// of panicking on a non-boundary slice.

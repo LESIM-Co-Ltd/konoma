@@ -154,9 +154,10 @@
 //! holds without checking.
 #![allow(dead_code)]
 
+use std::borrow::Cow;
 use std::ops::Range;
 
-use pulldown_cmark::{Alignment, Event, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CowStr, Event, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -172,9 +173,9 @@ use super::{
     math_url, mermaid_diagram_col, mermaid_fence_url, mermaid_placeholder_lines, next_details_open,
     normalize_cell, pad_to_width, parse_cell_segments_with_math, prefix_link_icons,
     render_html_block, render_mermaid_block, render_table_cells, scan_inline_math, scan_math_spans,
-    task_prefix_state, AlertKindColor, BlockAligns, CellAttrs, CellImage, CellSeg, CodeStyle,
-    ColAlign, ImagePlacement, ImageSlot, KonomaStyles, MathPart, MathSlot, MermaidSlot, SourceRun,
-    TableCells,
+    task_prefix_state, task_row_tag, AlertKindColor, BlockAligns, CellAttrs, CellImage, CellSeg,
+    CodeStyle, ColAlign, ImagePlacement, ImageSlot, KonomaStyles, MathPart, MathSlot, MermaidSlot,
+    SourceRun, TableCells, TaskMark,
 };
 
 /// What `render_doc` produced: the decorated lines (same shape `render_markdown_with_images`
@@ -213,6 +214,8 @@ pub struct RenderOut {
     /// pushed at the exact moment `render_item` decided to draw *some* checkbox for that item, so this
     /// is the render pass's own record, not an independent re-scan the caller has to reconcile by
     /// count against what actually ended up on screen (see `app::md_tasks::md_toggle_focused_task`).
+    /// Each marker span carries the index of its own entry (`task_record`): pair them by that
+    /// number, not by counting markers, since a later pass may drop or rebuild one.
     pub tasks: Vec<(char, usize)>,
     /// Every top-level block's own final (post-`decorate_headings_and_extras`) logical row range,
     /// in document order, ascending and non-overlapping — `doc.blocks[i]` drew rows `block_rows[i]`
@@ -569,7 +572,7 @@ pub fn render_doc_aligned(
                     classes: classes.clone(),
                     attrs: attrs.clone(),
                 };
-                render_heading(&mut w, doc, src, *level, inline.clone(), &meta);
+                render_heading(&mut w, doc, src, *level, inline.clone(), &meta, None);
             }
             BlockKind::Paragraph { inline } => {
                 render_paragraph_dispatch(
@@ -679,13 +682,14 @@ pub fn render_doc_aligned(
         let block_row_end = w.lines.len() + w.heading_rule_shift;
         block_rows.push(block_row_start..block_row_end);
     }
-    let lines = decorate_headings_and_extras(w.lines, width, icons, tasks);
+    let mut lines = decorate_headings_and_extras(w.lines, width, icons, tasks, &mut w.task_marks);
+    let tasks = recorded_positions(&mut lines, w.task_marks);
     RenderOut {
         lines,
         images: w.images,
         unsupported,
         code_blocks: w.code_blocks,
-        tasks: w.task_marks,
+        tasks,
         block_rows,
     }
 }
@@ -846,14 +850,15 @@ pub fn render_doc_diff(
             }
         }
     }
-    let lines = decorate_headings_and_extras(w.lines, width, icons, tasks);
+    let mut lines = decorate_headings_and_extras(w.lines, width, icons, tasks, &mut w.task_marks);
+    let tasks = recorded_positions(&mut lines, w.task_marks);
     DiffRenderOut {
         out: RenderOut {
             lines,
             images: w.images,
             unsupported: Vec::new(),
             code_blocks: w.code_blocks,
-            tasks: w.task_marks,
+            tasks,
             // A diff render has no use for per-block row bookkeeping of its own: `marks`, above,
             // already carries the row extent of every *changed* block (the only ones the `rendered`
             // presentation needs), and this function's own `Equal` arm draws straight from
@@ -1039,7 +1044,8 @@ fn contains_unsupported(blocks: &[Block], in_quote: bool) -> Option<&'static str
 struct Writer<'m> {
     lines: Vec<Line<'static>>,
     inline_styles: Vec<Style>,
-    link: Option<String>,
+    /// The open link: its URL, and where its label starts (row count and span count at the time).
+    link: Option<(String, usize, usize)>,
     styles: KonomaStyles,
     pending_block_gap: bool,
     math: Option<MathCtx<'m>>,
@@ -1078,7 +1084,7 @@ struct Writer<'m> {
     /// from `Writer::tasks` (the `&'m [char]` of configured custom states `render_item` reads to
     /// *detect* one in the first place). Merged across `render_bar_prefixed_body`'s isolation boundary
     /// the same way `images`/`code_blocks` are.
-    task_marks: Vec<(char, usize)>,
+    task_marks: Vec<TaskMark>,
     after_math: bool,
     /// Whether the very last thing pushed onto `self.lines` was the end of a GitHub alert or
     /// `Details` block — `render_alert_from_model`/`render_details_from_model` are the *only* two
@@ -1413,13 +1419,26 @@ impl<'m> Writer<'m> {
 
     /// Opens a link: remembers its URL until the matching `leave_link` closes it.
     fn enter_link(&mut self, url: String) {
-        self.link = Some(url);
+        let spans = self.lines.last().map_or(0, |l| l.spans.len());
+        self.link = Some((url, self.lines.len(), spans));
     }
 
     /// Closes the link opened by `enter_link`, appending its URL after the label — see the module
     /// doc comment's "How inline content is rendered" section for the exact span shape this produces.
+    ///
+    /// A link always gets a label: `collapse_links` takes the span before `" ("` as one, so a link
+    /// that wrote nothing (`[](url)`) shows its URL instead of handing over whatever precedes it.
     fn leave_link(&mut self) {
-        if let Some(link) = self.link.take() {
+        if let Some((link, rows, spans)) = self.link.take() {
+            let start = if self.lines.len() == rows { spans } else { 0 };
+            let unlabelled = self.lines.last().is_none_or(|l| {
+                l.spans
+                    .get(start..)
+                    .is_none_or(|label| label.iter().all(|s| s.content.is_empty()))
+            });
+            if unlabelled {
+                self.append_span(Span::styled(link.clone(), self.styles.link()));
+            }
             self.append_span(Span::raw(" ("));
             self.append_span(Span::styled(link, self.styles.link()));
             self.append_span(Span::raw(")"));
@@ -1665,6 +1684,59 @@ fn events_iter<'a, 'e>(
     events: &'e [(Event<'a>, Range<usize>)],
 ) -> impl Iterator<Item = Event<'a>> + 'e {
     events.iter().map(|(ev, _)| ev.clone())
+}
+
+/// A custom task's `[c]`, starting at byte `open`, as the text it is. pulldown-cmark can read part
+/// of it as Markdown, which a task marker never is:
+///
+/// * where the parsed text defines `[c]: url`, the whole `[c]` is a shortcut reference link, whose
+///   two events become the bracket characters;
+/// * otherwise a state that is a delimiter (`*`, `_`, `~`, `^`) can open emphasis, a subscript or a
+///   superscript that a later run closes, and that pair's two events become the one delimiter character each stands
+///   on: the state itself, and the closing character that ends the pair's range.
+///
+/// The events come out as many as before, and unchanged where neither happened.
+fn task_marker_as_text<'e, 'a>(
+    events: &'e [(Event<'a>, Range<usize>)],
+    open: usize,
+    state: char,
+) -> Cow<'e, [(Event<'a>, Range<usize>)]> {
+    // `[`, the state, `]`: a `[c][]`, `[c][ref]` or `[c](url)` link is longer and stays a link.
+    let marker = open..open + state.len_utf8() + 2;
+    // A pair opened by the state character itself; any later emphasis starts past the `]`.
+    let found = events.iter().enumerate().find(|(_, (ev, r))| match ev {
+        Event::Start(Tag::Link { .. }) => *r == marker,
+        Event::Start(Tag::Emphasis | Tag::Strikethrough | Tag::Subscript | Tag::Superscript) => {
+            r.start == open + 1
+        }
+        _ => false,
+    });
+    let Some((start, (Event::Start(tag), range))) = found else {
+        return Cow::Borrowed(events);
+    };
+    // No other element of the same kind spans exactly the same bytes, so this is its own end.
+    let kind = tag.to_end();
+    let Some(end) = events
+        .iter()
+        .position(|(ev, r)| matches!(ev, Event::End(e) if *e == kind) && r == range)
+    else {
+        return Cow::Borrowed(events);
+    };
+    let (first, last): (CowStr<'a>, CowStr<'a>) = if kind == TagEnd::Link {
+        ("[".into(), "]".into())
+    } else {
+        // The state is one delimiter character long, and so is what closes it.
+        (state.to_string().into(), state.to_string().into())
+    };
+    let first_at = if kind == TagEnd::Link {
+        open
+    } else {
+        range.start
+    };
+    let mut out = events.to_vec();
+    out[start] = (Event::Text(first), first_at..first_at + 1);
+    out[end] = (Event::Text(last), range.end - 1..range.end);
+    Cow::Owned(out)
 }
 
 /// Whether the byte at `pos` of `src` is escaped by a backslash — an odd run of `\` right before it.
@@ -2045,6 +2117,7 @@ fn render_heading(
     level: u8,
     inline: Range<usize>,
     meta: &HeadingMeta,
+    task_marker: Option<(usize, char)>,
 ) {
     if w.pending_block_gap {
         w.emit_blank_row();
@@ -2063,11 +2136,13 @@ fn render_heading(
         None => (inline, Vec::new()),
     };
     w.heading_row_style = Some(heading_style);
-    walk_inline(
-        &mut inline_events(w.math.is_some(), src, &doc.events[text_range]),
-        w,
-        None,
-    );
+    // A setext heading can be the first thing in a task item; its `[c]` is the marker too.
+    let events = &doc.events[text_range];
+    let events = match task_marker {
+        Some((open, state)) => task_marker_as_text(events, open, state),
+        None => Cow::Borrowed(events),
+    };
+    walk_inline(&mut inline_events(w.math.is_some(), src, &events), w, None);
     if let Some(suffix) = meta.to_suffix() {
         w.append_span(Span::styled(suffix, w.styles.heading_meta()));
     }
@@ -5335,7 +5410,7 @@ fn render_block(block: &Block, w: &mut Writer<'_>, doc: &Doc<'_>, src: &str, ctx
                 classes: classes.clone(),
                 attrs: attrs.clone(),
             };
-            render_heading(w, doc, src, *level, inline.clone(), &meta);
+            render_heading(w, doc, src, *level, inline.clone(), &meta, None);
         }
         BlockKind::Paragraph { inline } => {
             if is_real_paragraph(src, block) {
@@ -5475,6 +5550,51 @@ fn render_list(
     }
 }
 
+/// Records the checkbox just written on the current row: its source position, and the tag that lets
+/// `decorate_extras` draw it as one. The two only ever happen together.
+fn record_task(w: &mut Writer<'_>, state: char, state_at: usize) {
+    let index = w.task_marks.len();
+    w.task_marks.push(TaskMark {
+        state,
+        state_at,
+        drawn: false,
+    });
+    if let Some(line) = w.lines.last_mut() {
+        line.spans.push(task_row_tag(index));
+    }
+}
+
+/// The finished document's checkbox positions. A record that did not become a box on screen (the row
+/// turned out to be something else) is dropped, and the numbers the boxes carry are updated to match.
+fn recorded_positions(lines: &mut [Line<'static>], marks: Vec<TaskMark>) -> Vec<(char, usize)> {
+    let mut positions = Vec::with_capacity(marks.len());
+    let renumbered: Vec<Option<usize>> = marks
+        .into_iter()
+        .map(|m| {
+            m.drawn.then(|| {
+                positions.push((m.state, m.state_at));
+                positions.len() - 1
+            })
+        })
+        .collect();
+    for span in lines.iter_mut().flat_map(|l| l.spans.iter_mut()) {
+        if let Some(Some(new)) = super::task_record(span).and_then(|old| renumbered.get(old)) {
+            span.style = super::task_record_style(*new);
+        }
+    }
+    positions
+}
+
+/// Where the bullet of the list item whose range starts at `start` is. The parser's range often
+/// starts right there, but it can also start earlier: at the item's indentation, at a blank line
+/// before it, or (with a tab after `>`) at the quote marker around it. None of the characters
+/// skipped here can be a list marker.
+fn item_marker_at(src: &str, start: usize) -> usize {
+    src[start..]
+        .find(|c| !matches!(c, ' ' | '\t' | '\r' | '\n' | '>'))
+        .map_or(src.len(), |off| start + off)
+}
+
 /// Renders one list item into `w`, in place — the marker, then, where the item has one, the task
 /// marker, then, for the item's own remaining content, whichever of
 /// `render_paragraph`/`render_block`/`walk_inline` its own first child calls for (see below).
@@ -5572,15 +5692,8 @@ fn render_item(
     // inline content (see `model::Task`'s own doc comment and
     // `custom_task_state_char_is_not_recognized_as_a_task_by_pulldown_cmark`). Detected here the
     // identical way `decorate_extras`'s own `replace_task_checkbox` detects one on a *rendered*
-    // line's text (`task_prefix_state`) — but applied to this item's own source range instead:
-    // `item_src_start` is always the item's own bullet character (`- `/`* `/`+ `), regardless of
-    // nesting — a list item's own marker is never repeated on a continuation line the way a block
-    // quote's `>` is, and never carries a parent list's own indentation either (both confirmed
-    // directly against the model: `item.src` for a nested item, or one inside a block quote, starts
-    // exactly at its own bullet byte, indentation and any `>` prefix already excluded — see this
-    // file's own module doc comment's citation of `model.rs`'s equivalent tests) — so
-    // `task_prefix_state`'s own "first byte must be a bullet" check is safe to run directly against
-    // `src[item_src_start..]` with no line re-slicing of any kind on this file's own part.
+    // line's text (`task_prefix_state`) — but applied to this item's own source instead, starting at
+    // its bullet (`item_marker_at`: the item's range does not always start there).
     //
     // Only the item's own **first physical line** is a candidate (a checkbox's own trailing `]` must
     // be followed by whitespace or end-of-line, never a literal `\n` — the "any text after it" case
@@ -5590,12 +5703,13 @@ fn render_item(
     // `task`'s own match below, both because it decides `checkbox_shares_the_marker_row`
     // (`loose_first`'s own gap has to be settled before anything writes to `w.lines`) and because
     // the `None` arm below reuses this exact value instead of re-deriving it a second time.
+    // `(state, byte offset of the state character in `src`)`.
     let custom_task = if task.is_none() {
-        let first_line_end = src[item_src_start..]
-            .find('\n')
-            .map_or(src.len(), |off| item_src_start + off);
-        let first_line = &src[item_src_start..first_line_end];
-        task_prefix_state(first_line, w.tasks)
+        let marker = item_marker_at(src, item_src_start);
+        // Without its line ending, which a lone CR is too: a `\r` would not count as the end of a
+        // text-less marker.
+        let first_line = src[marker..].split(['\n', '\r']).next().unwrap_or("");
+        task_prefix_state(first_line, w.tasks).map(|(state, off)| (state, marker + off))
     } else {
         None
     };
@@ -5673,30 +5787,24 @@ fn render_item(
             // `Event::TaskListMarker` for either kind — see `model::Task`'s own doc comment) still
             // writes the literal `"[ ] "`/`"[x] "` text here (unchanged — matching production, which
             // never decorates an ordered item's own checkbox either) but is never turned into a
-            // sentinel span, so `build_md_items`'s "Nth sentinel on screen == task_marks[N]" ordinal
-            // pairing (see its own doc comment) must never count that entry at all — pushing it
-            // regardless (this file's pre-existing bug, found live: a document mixing an ordered
-            // task list ahead of an unordered one toggled the *ordered* item's own, invisible,
-            // never-decorated checkbox when `Space` was pressed on the *visible*, unordered one)
-            // silently shifted every later unordered task's own ordinal down by one per ordered task
-            // ahead of it in the document, pairing the focused sentinel with a completely different
-            // checkbox's byte offset instead of degrading to `None` the way a genuine count mismatch
-            // does (principle #3) — a wrong answer is worse than a safe refusal.
+            // sentinel span and gets no record: `RenderOut::tasks` holds drawn checkboxes only.
             if counter.is_none() {
-                w.task_marks.push((t.state, t.state_at));
+                record_task(w, t.state, t.state_at);
             }
         }
         None => {
-            if let Some((state, off)) = custom_task {
-                // No equivalent gate needed here: `custom_task` (above) already requires
-                // `src[item_src_start..]`'s own first byte to be a bullet char (mirroring
-                // `task_prefix_state`'s identical check on the *rendered* line) — an ordered item's
-                // own source starts with a digit, so `custom_task` is already `None` for one, with
-                // nothing left for a second gate to filter out.
-                w.task_marks.push((state, item_src_start + off));
+            if let Some((state, state_at)) = custom_task {
+                // No equivalent gate needed here: `custom_task` (above) already requires a bullet
+                // char at the item's marker (mirroring `task_prefix_state`'s identical check on the
+                // *rendered* line) — an ordered item's marker is a digit, so `custom_task` is already
+                // `None` for one, with nothing left for a second gate to filter out.
+                record_task(w, state, state_at);
             }
         }
     }
+
+    // Where a custom task's `[` is, and its state: the `[` is one byte before the state character.
+    let task_marker = custom_task.map(|(state, state_at)| (state_at - 1, state));
 
     let mut rest = children;
     if let Some(first) = children.first() {
@@ -5732,19 +5840,15 @@ fn render_item(
                 // one `loose_first` just opened above (loose) — never a *second* blank-line push of
                 // its own; that is exactly what distinguishes this from `render_paragraph`, which this
                 // call deliberately bypasses for the item's own first child.
+                let events = &doc.events[inline.clone()];
+                let events = match task_marker {
+                    Some((open, state)) => task_marker_as_text(events, open, state),
+                    None => Cow::Borrowed(events),
+                };
                 if ctx.math_here {
-                    walk_inline_math(
-                        &mut events_iter_ranged(&doc.events[inline.clone()]),
-                        w,
-                        src,
-                        first.src.start,
-                    );
+                    walk_inline_math(&mut events_iter_ranged(&events), w, src, first.src.start);
                 } else {
-                    walk_inline(
-                        &mut inline_events(w.math.is_some(), src, &doc.events[inline.clone()]),
-                        w,
-                        None,
-                    );
+                    walk_inline(&mut inline_events(w.math.is_some(), src, &events), w, None);
                 }
                 // `loose_first == true`: this was a *real* paragraph — `end_paragraph()`'s own
                 // unconditional `pending_block_gap = true` applies, exactly as it would via
@@ -5764,6 +5868,20 @@ fn render_item(
                 w.pending_block_gap =
                     loose_first && !checkbox_shares_the_marker_row && !w.after_math;
             }
+        } else if let BlockKind::Heading {
+            level,
+            inline,
+            id,
+            classes,
+            attrs,
+        } = &first.kind
+        {
+            let meta = HeadingMeta {
+                id: id.clone(),
+                classes: classes.clone(),
+                attrs: attrs.clone(),
+            };
+            render_heading(w, doc, src, *level, inline.clone(), &meta, task_marker);
         } else {
             render_block(first, w, doc, src, ctx);
         }
@@ -6121,11 +6239,18 @@ fn render_quote(w: &mut Writer<'_>, doc: &Doc<'_>, src: &str, children: &[Block]
         details_interactive: ctx.details_interactive,
         list_depth: 0,
     };
+    // One list for the whole document, so a box's record number is unique across sub-writers.
+    inner.task_marks = std::mem::take(&mut w.task_marks);
     for child in children {
         render_block(child, &mut inner, doc, src, child_ctx);
     }
-    let decorated =
-        decorate_headings_and_extras(inner.lines, inner.width, inner.icons, inner.tasks);
+    let decorated = decorate_headings_and_extras(
+        inner.lines,
+        inner.width,
+        inner.icons,
+        inner.tasks,
+        &mut inner.task_marks,
+    );
     let prefix = Span::raw(">");
     let style = w.styles.blockquote();
     // Where `inner`'s own first line is about to land in `w`, and how far every one of its own
@@ -6145,7 +6270,7 @@ fn render_quote(w: &mut Writer<'_>, doc: &Doc<'_>, src: &str, children: &[Block]
     w.images
         .extend(rebase_nested_images(inner.images, base, QUOTE_PREFIX_COLS));
     w.code_blocks.extend(inner.code_blocks);
-    w.task_marks.extend(inner.task_marks);
+    w.task_marks = inner.task_marks;
     // Because of the isolation above, `w.after_math` can never legitimately be `true` here either —
     // nothing inside a quote's own subtree can have set it (`math_here: false`, throughout) — so this
     // stays the plain, unconditional `pending_block_gap = true`, exactly as before this fix.
@@ -6243,7 +6368,8 @@ fn rebase_nested_images(
 /// `render_details_from_model`'s own `glued_body` reparses a `<details>` block's *entire* raw body in
 /// one shot, never split at whatever sibling boundary the pathological gluing happened to fall on).
 ///
-/// This function then does the identical thing `render_details_from_model` already does for a glued
+/// This function then does the identical thing (through the shared [`render_reparsed_body`])
+/// `render_details_from_model` already does for a glued
 /// `<details>` body (`model::BlockKind::Details.glued_body`): copies that raw range out, strips its own
 /// per-line blockquote marker (`dequote_alert_body` — every physical line in that range still carries
 /// its own literal `>`, since `Block::src` is a contiguous byte range into the *whole* document, not a
@@ -6274,33 +6400,8 @@ fn render_alert_from_model(
     let bar = alert_bar(kind.color());
     match glued_alert_body(children, header_end) {
         Some(glued_range) => {
-            // Owned, not borrowed from `src`: `Doc::parse` needs a string that outlives this whole
-            // call — mirrors `render_details_from_model`'s own identical `body_src` for
-            // `glued_body`, see that function's own doc comment for why an isolated copy, not a
-            // slice of `src`, is the right shape here.
-            let base = glued_range.start;
-            let (body_src, line_map) = dequote_alert_body(&src[glued_range]);
-            let nested = Doc::parse(&body_src);
-            // `render_bar_prefixed_body` merges its own inner `Writer`'s `task_marks` onto `w`'s
-            // (`w.task_marks.extend(inner.task_marks)`) — always appended, never inserted — so the
-            // slice pushed by *this* call is exactly the tail starting at `marks_before`. Every one of
-            // those offsets was computed against `body_src` (`Writer::render_item`'s own `t.state_at`/
-            // `item_src_start + off`, both "absolute byte offset into `src`" for whichever `src` this
-            // particular call was handed — `body_src` here, not the real file) — see
-            // `remap_glued_alert_offset`'s own doc comment for why translating them back is not just
-            // "add `base`": `dequote_alert_body` does not merely slice, it strips a different number of
-            // marker bytes off every physical line, so no single constant offset holds across a line
-            // boundary. Left unmapped, `Space`/`Enter` on a real task inside a glued alert body writes
-            // its new state character at the *wrong* byte in the user's actual file — confirmed
-            // directly: `app::tests::md_task_toggle_is_byte_exact_across_the_corpus` failed on exactly
-            // this shape (`task_corpus: task-lookalike inside an indented block nested in an alert
-            // stays literal`) before this remap existed, "別の位置を書き換えた" against a real temp
-            // file, not merely a mismatched assertion in isolation.
-            let marks_before = w.task_marks.len();
-            render_bar_prefixed_body(w, &nested, &body_src, &nested.blocks, bar);
-            for mark in &mut w.task_marks[marks_before..] {
-                mark.1 = base + remap_glued_alert_offset(mark.1, &line_map);
-            }
+            let body = ReparsedBody::dequoted(src, glued_range);
+            render_reparsed_body(w, &body, bar);
         }
         None => {
             let trimmed = trim_leading_header(children, doc, header_end);
@@ -6345,6 +6446,46 @@ fn glued_alert_body(children: &[Block], header_end: usize) -> Option<Range<usize
     )
 }
 
+/// How many block containers, one inside another, [`reparsed_alert_body`] reads: `Doc::parse`
+/// recurses once per level.
+const MAX_ALERT_NESTING: usize = 64;
+
+/// The alert body the renderer parses again that holds the byte at `at` of `src`: that body's own
+/// text, cut and dequoted as `render_alert_from_model` does it, and where the byte stands in it.
+/// `None` when no alert body is parsed again there, when the byte is a quote marker the cut removes,
+/// and when `src` nests too deeply to build its tree. Whether alerts are drawn at all is the
+/// caller's to know.
+pub fn reparsed_alert_body(src: &str, at: usize) -> Option<(String, usize)> {
+    let mut depth = 0usize;
+    for event in pulldown_cmark::Parser::new_ext(src, super::model::parse_options()) {
+        match event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth > MAX_ALERT_NESTING {
+            return None;
+        }
+    }
+    let doc = Doc::parse(src);
+    let mut blocks = &doc.blocks;
+    loop {
+        let block = blocks.iter().find(|b| b.src.contains(&at))?;
+        // Outermost first: once a body is parsed again, nothing below it is drawn from `doc`.
+        if matches!(block.kind, BlockKind::Quote { alert: Some(_), .. }) {
+            let header_end = line_after(src, block.src.start);
+            if let Some(range) = glued_alert_body(&block.children, header_end) {
+                if range.contains(&at) {
+                    let body = ReparsedBody::dequoted(src, range);
+                    let inside = body.body_offset(at)?;
+                    return Some((body.text, inside));
+                }
+            }
+        }
+        blocks = &block.children;
+    }
+}
+
 /// Strips one level of blockquote marker (`markdown.rs`'s own `strip_blockquote`/`is_blockquote_line`
 /// pair, reused rather than re-derived) from every physical line of `raw`. Needed because `raw`
 /// (`glued_alert_body`'s own `range`, a raw slice of the whole document's `src`) is *not* marker-free:
@@ -6361,8 +6502,8 @@ fn glued_alert_body(children: &[Block], header_end: usize) -> Option<Range<usize
 /// Also returns a `line_map`, `(dequoted_line_start, raw_line_start)` pairs in source order, one per
 /// physical line — `remap_glued_alert_offset`'s own input, and the reason this function does *not*
 /// just return `String` the way an earlier version did: unlike `render_details_from_model`'s own
-/// `glued_body` (whose `body_src` is a plain, unmodified slice of `src`, so `range.start` alone is
-/// already the right correction for anything the isolated re-render reports), this function *removes*
+/// `glued_body` (a plain, unmodified slice of `src`, where the start of the range is the whole
+/// correction — [`ReparsedBody::slice`]), this function *removes*
 /// bytes — a different number per line (a bare `>` strips one, `> ` strips two, an already-marker-free
 /// line strips zero) — so no single constant offset can translate a `body_src`-relative position back
 /// into `raw`'s own coordinate space; only a per-line table can. `raw`'s own EOL sequence (`\n` or a
@@ -6400,8 +6541,8 @@ fn dequote_alert_body(raw: &str) -> (String, Vec<(usize, usize)>) {
 /// line in the order `dequote_alert_body`'s own loop visited them, so `partition_point` applies) and
 /// carries the same within-line distance over to the raw side: the dequoted and raw text are
 /// byte-identical from the marker's own end through that line's own terminator, so an offset `d` bytes
-/// into the dequoted line is also `d` bytes into the raw one. `render_alert_from_model`'s own call site
-/// adds `glued_range.start` on top of this function's own result — `line_map`'s "raw" side is relative
+/// into the dequoted line is also `d` bytes into the raw one. [`ReparsedBody::source_offset`]
+/// adds the start of the cut on top of this function's own result — `line_map`'s "raw" side is relative
 /// to `raw` (`dequote_alert_body`'s own parameter, itself already `src[glued_range]`), not to the whole
 /// document, so this function alone cannot produce an absolute `src` offset on its own.
 fn remap_glued_alert_offset(body_offset: usize, line_map: &[(usize, usize)]) -> usize {
@@ -6556,17 +6697,77 @@ fn render_details_from_model(
         if !children.is_empty() {
             render_bar_prefixed_body(w, doc, src, children, details_bar());
         } else if let Some(range) = glued_body {
-            // Owned, not borrowed from `src`: `Doc::parse` needs a string that outlives this whole
-            // call, and this one's own text has nothing to do with the outer document's lifetime —
-            // see this function's own doc comment on why an isolated copy, not a slice of `src`, is
-            // the right shape here.
-            let body_src = src[range].to_string();
-            let nested = Doc::parse(&body_src);
-            render_bar_prefixed_body(w, &nested, &body_src, &nested.blocks, details_bar());
+            render_reparsed_body(w, &ReparsedBody::slice(src, range), details_bar());
         }
     }
     w.pending_block_gap = false;
     w.fresh_boundary = true;
+}
+
+/// A body that has to be parsed a second time (a glued `<details>` body, a glued alert body): a
+/// copy cut out of the enclosing text, together with the way back into that text. Everything the
+/// nested render records as a byte position is relative to `text`, so it cannot leave
+/// [`render_reparsed_body`] without going through [`ReparsedBody::source_offset`].
+struct ReparsedBody {
+    text: String,
+    /// Where the cut starts in the enclosing text.
+    base: usize,
+    /// `(line start in `text`, matching position in the cut)`, one entry per line whose start moved
+    /// (see `dequote_alert_body`).
+    line_map: Vec<(usize, usize)>,
+}
+
+impl ReparsedBody {
+    /// `src[range]`, byte for byte.
+    fn slice(src: &str, range: Range<usize>) -> Self {
+        ReparsedBody {
+            base: range.start,
+            text: src[range].to_string(),
+            line_map: vec![(0, 0)],
+        }
+    }
+
+    /// `src[range]` with one level of blockquote marker removed from every line.
+    fn dequoted(src: &str, range: Range<usize>) -> Self {
+        let base = range.start;
+        let (text, line_map) = dequote_alert_body(&src[range]);
+        ReparsedBody {
+            text,
+            base,
+            line_map,
+        }
+    }
+
+    /// The offset into the enclosing text of the byte at `offset` in `text`.
+    fn source_offset(&self, offset: usize) -> usize {
+        self.base + remap_glued_alert_offset(offset, &self.line_map)
+    }
+
+    /// The reverse of [`Self::source_offset`]: `None` when the byte at `source` of the enclosing
+    /// text is not in `text` (before the cut, past it, or part of a removed marker).
+    fn body_offset(&self, source: usize) -> Option<usize> {
+        let cut = source.checked_sub(self.base)?;
+        let idx = self
+            .line_map
+            .partition_point(|&(_, raw_start)| raw_start <= cut)
+            .checked_sub(1)?;
+        let (body_start, raw_start) = self.line_map[idx];
+        let offset = body_start + (cut - raw_start);
+        (offset < self.text.len() && self.source_offset(offset) == source).then_some(offset)
+    }
+}
+
+/// Parses `body` on its own and renders it behind `bar` — the only place this file parses anything a
+/// second time. The positions the nested render recorded are translated into the enclosing text's
+/// coordinates here, so a re-parse inside a re-parse composes: each level translates by one step.
+fn render_reparsed_body(w: &mut Writer<'_>, body: &ReparsedBody, bar: Span<'static>) {
+    let nested = Doc::parse(&body.text);
+    // The nested render only ever appends to `task_marks`, so its own entries are the tail.
+    let marks_before = w.task_marks.len();
+    render_bar_prefixed_body(w, &nested, &body.text, &nested.blocks, bar);
+    for mark in &mut w.task_marks[marks_before..] {
+        mark.state_at = body.source_offset(mark.state_at);
+    }
 }
 
 /// Shared body-rendering half of `render_alert_from_model`/`render_details_from_model`: renders
@@ -6682,11 +6883,18 @@ fn render_bar_prefixed_body(
         details_interactive: false,
         list_depth: 0,
     };
+    // One list for the whole document, so a box's record number is unique across sub-writers.
+    inner.task_marks = std::mem::take(&mut w.task_marks);
     for child in children {
         render_block(child, &mut inner, doc, src, body_ctx);
     }
-    let decorated =
-        decorate_headings_and_extras(inner.lines, inner.width, inner.icons, inner.tasks);
+    let decorated = decorate_headings_and_extras(
+        inner.lines,
+        inner.width,
+        inner.icons,
+        inner.tasks,
+        &mut inner.task_marks,
+    );
     // Read before the emit loop below moves `w.lines.len()` on — see `rebase_nested_images`.
     let base = w.lines.len() + w.heading_rule_shift;
     for line in decorated {
@@ -6708,7 +6916,7 @@ fn render_bar_prefixed_body(
     // in document order, at the exact point this alert/`<details>` sits in the *outer* walk, matching
     // where its own bar-prefixed lines just landed in `w.lines` two statements up.
     w.code_blocks.extend(inner.code_blocks);
-    w.task_marks.extend(inner.task_marks);
+    w.task_marks = inner.task_marks;
 }
 
 #[cfg(test)]
@@ -9168,13 +9376,12 @@ mod tests {
         // (the actual, reported symptom: before this fix, `decorate_extras`'s own
         // `replace_task_checkbox` never recognized either malformed line as a checkbox at all, so
         // this style was never applied).
-        let checkbox_style = super::super::task_marker_style();
         for line in &out.lines {
             let checkbox = line
                 .spans
                 .iter()
-                .find(|s| s.style == checkbox_style)
-                .unwrap_or_else(|| panic!("no task_marker_style() span on line {line:?}"));
+                .find(|s| super::super::is_task_span(s))
+                .unwrap_or_else(|| panic!("no task marker span on line {line:?}"));
             assert_eq!(checkbox.content.as_ref(), "[ ] ");
         }
         // `task_marks` (what `y c`/write-back/Space-toggle read the byte offset from) must still
@@ -9265,11 +9472,10 @@ mod tests {
     fn checkbox_inside_a_plain_quote_is_decorated_and_recorded() {
         let out = render("> - [ ] quoted task\n", true, false);
         assert_eq!(lines_text(&out), vec!["> - [ ] quoted task"]);
-        let checkbox_style = super::super::task_marker_style();
         let checkbox = out.lines[0]
             .spans
             .iter()
-            .find(|s| s.style == checkbox_style)
+            .find(|s| super::super::is_task_span(s))
             .expect("the checkbox span must carry the Tab-focus sentinel style");
         assert_eq!(checkbox.content.as_ref(), "[ ] ");
         assert_eq!(out.tasks, vec![(' ', 5)], "tasks: {:?}", out.tasks);
@@ -9295,9 +9501,8 @@ mod tests {
     fn checkbox_inside_a_doubly_nested_quote_is_also_decorated() {
         let out = render("> > - [ ] x\n", true, false);
         assert_eq!(lines_text(&out), vec!["> > - [ ] x"]);
-        let checkbox_style = super::super::task_marker_style();
         assert!(
-            out.lines[0].spans.iter().any(|s| s.style == checkbox_style),
+            out.lines[0].spans.iter().any(super::super::is_task_span),
             "lines: {:?}",
             out.lines[0]
         );
@@ -10735,6 +10940,173 @@ mod tests {
     /// (`math: None` by construction — see `fresh_writer`'s own doc comment) to confirm the
     /// defensive fallback degrades to "render nothing" rather than panicking on the `unwrap` this
     /// function's own doc comment explains it deliberately does not use.
+    /// With and without `[c]: url`, a custom task item draws the same rows and records the same
+    /// positions: in the ordinary walk, the math walk and a setext heading that opens an item
+    /// (which draws no box either way, and must not turn into a link).
+    #[test]
+    fn a_reference_definition_changes_nothing_in_a_custom_task_item() {
+        let bodies = [
+            "- [/] one\n",
+            "- [/]\n",
+            "- [/] one\n\n- [/] two\n",
+            "- [/] $a$ then **b**\n- [/] x $c$\n",
+            "- [/] one\n\n  $$\n  d\n  $$\n",
+            "- [/] a\n  ---\n",
+            "- [/] a\n  ===\n",
+            "- [x]\n",
+            "- [a] upper case label\n",
+        ];
+        let mut checked = 0usize;
+        for body in bodies {
+            for math_on in [false, true] {
+                let draw = |src: &str| {
+                    let doc = Doc::parse(src);
+                    let math_slot = |_: &str, _: bool| MathSlot::Raw;
+                    let out = render_doc(
+                        &doc,
+                        src,
+                        80,
+                        CodeStyle::default(),
+                        "TwoDark",
+                        false,
+                        &[' ', 'x', '/', 'a'],
+                        &no_images,
+                        &no_mermaid,
+                        "Enter: full screen",
+                        true,
+                        &math_slot,
+                        math_on,
+                    );
+                    (lines_text(&out), out.tasks)
+                };
+                let plain = draw(body);
+                let defined = draw(&format!("{body}\n[/]: /u\n[x]: /u\n[A]: /u\n"));
+                assert_eq!(defined, plain, "{body:?} math {math_on}");
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 18);
+    }
+
+    /// A custom state that is also a delimiter (`*`, `_`, `~`, `^`) never pairs with a later run: one
+    /// box, the same screen with and without `[c]: url`, the closing character still there, and
+    /// emphasis written after the marker still drawn as emphasis.
+    #[test]
+    fn a_delimiter_task_state_never_opens_emphasis() {
+        use ratatui::style::Modifier;
+        let draw = |src: &str, state: char, math_on: bool| {
+            let doc = Doc::parse(src);
+            let math_slot = |_: &str, _: bool| MathSlot::Raw;
+            render_doc(
+                &doc,
+                src,
+                80,
+                CodeStyle::default(),
+                "TwoDark",
+                false,
+                &[' ', 'x', state],
+                &no_images,
+                &no_mermaid,
+                "Enter: full screen",
+                true,
+                &math_slot,
+                math_on,
+            )
+        };
+        let boxes = |out: &RenderOut| {
+            out.lines
+                .iter()
+                .flat_map(|l| l.spans.iter())
+                .filter(|s| crate::markdown::is_task_span(s))
+                .count()
+        };
+        // `{c}` is the state. Each tail must stay on screen as written.
+        let tails = [
+            "a{c}",
+            "a",
+            "a{c}{c}",
+            "a{c}{c}{c}",
+            "日本{c} tail",
+            "a{c} and b{c}",
+            "a\n  more{c}",
+        ];
+        let shapes = [
+            ("tight", "- [{c}] {t}\n"),
+            ("loose", "- [{c}] {t}\n\n- plain\n"),
+            ("setext", "- [{c}] {t}\n  ---\n"),
+            ("math", "- [{c}] $m$ {t} $n$\n"),
+            ("display math", "- [{c}] {t}\n\n  $$\n  d\n  $$\n"),
+        ];
+        let mut checked = 0usize;
+        for state in ['*', '_', '~', '^'] {
+            let c = state.to_string();
+            for tail in tails {
+                for (shape, template) in shapes {
+                    let src = template.replace("{t}", tail).replace("{c}", &c);
+                    let tail = tail.replace("{c}", &c);
+                    for math_on in [false, true] {
+                        let what = format!("{src:?} math {math_on}");
+                        let plain = draw(&src, state, math_on);
+                        let defined = draw(&format!("{src}\n[{c}]: /u\n"), state, math_on);
+                        let text = lines_text(&plain);
+                        assert_eq!(text, lines_text(&defined), "{what}");
+                        assert_eq!(plain.tasks, defined.tasks, "{what}");
+                        // A setext heading that opens an item draws no box, in any state.
+                        let want = usize::from(shape != "setext");
+                        assert_eq!(boxes(&plain), want, "{what}: {text:?}");
+                        assert_eq!(boxes(&defined), want, "{what}");
+                        let all = format!("{text:?}");
+                        for piece in tail.split("\n  ") {
+                            assert!(all.contains(piece), "{what}: {piece:?} not in {all}");
+                        }
+                        assert_eq!(plain.tasks.len(), want, "{what}");
+                        if want == 0 {
+                            assert!(all.contains(&format!("[{c}]")), "{what}: {all}");
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 4 * 7 * 5 * 2);
+
+        // Emphasis of its own, after the marker, is untouched.
+        let mut kept = 0usize;
+        for (state, body, word, modifier) in [
+            (
+                '*',
+                "- [*] important *really*\n",
+                "really",
+                Modifier::ITALIC,
+            ),
+            ('*', "- [*] **bold**\n", "bold", Modifier::BOLD),
+            ('*', "- [*] *a* b*\n", "a", Modifier::ITALIC),
+            (
+                '_',
+                "- [_] important _really_\n",
+                "really",
+                Modifier::ITALIC,
+            ),
+            ('_', "- [_] __bold__\n", "bold", Modifier::BOLD),
+            ('~', "- [~] ~~gone~~\n", "gone", Modifier::CROSSED_OUT),
+            ('*', "- [*] x **bold** y*\n", "bold", Modifier::BOLD),
+        ] {
+            for math_on in [false, true] {
+                let out = draw(body, state, math_on);
+                assert_eq!(boxes(&out), 1, "{body:?}");
+                assert!(
+                    out.lines.iter().flat_map(|l| l.spans.iter()).any(|s| {
+                        s.content.contains(word) && s.style.add_modifier.contains(modifier)
+                    }),
+                    "{body:?} math {math_on}: {:?}",
+                    out.lines
+                );
+                kept += 1;
+            }
+        }
+        assert_eq!(kept, 14);
+    }
+
     #[test]
     fn render_math_slot_with_no_math_context_at_all_renders_nothing() {
         let mut w = fresh_writer();
@@ -11812,6 +12184,74 @@ mod tests {
                 mark_len,
                 diff_out.out.lines.len()
             );
+        }
+
+        /// A custom task's `[c]` is a checkbox whatever either side of a diff defines, so a
+        /// definition changes nothing that is drawn: not the boxes, not the rows, no `(url)`.
+        #[test]
+        fn custom_task_states_do_not_depend_on_the_definitions_of_either_side() {
+            let bodies = [
+                "- [/] one\n- [/] two\n",
+                "- [/] one\n\n- [/] two\n",
+                "<details open>\n<summary>s</summary>\n- [/] one\n</details>\n",
+                "> [!NOTE]\n> - [/] one\n",
+                "> - [/] one\n>   - [/] two\n",
+            ];
+            let drawn = |old_src: &str, new_src: &str| {
+                let old = Doc::parse(old_src);
+                let new = Doc::parse(new_src);
+                let ops = crate::markdown::diff::block_ops(&old, &new, old_src, new_src);
+                let out = render_doc_diff(
+                    &old,
+                    old_src,
+                    &new,
+                    new_src,
+                    &ops,
+                    80,
+                    CodeStyle::default(),
+                    "TwoDark",
+                    false,
+                    &[' ', 'x', '/'],
+                    &|_: &str, _: Option<u16>| ImageSlot::Unavailable,
+                    &no_mermaid,
+                    "Enter: full screen",
+                    true,
+                    &no_math,
+                    false,
+                    BlockAligns::default(),
+                )
+                .out;
+                let boxes: Vec<String> = out
+                    .lines
+                    .iter()
+                    .filter(|l| l.spans.iter().any(crate::markdown::is_task_span))
+                    .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+                    .collect();
+                let all: String = out
+                    .lines
+                    .iter()
+                    .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+                    .collect();
+                (boxes, all, out.tasks.len())
+            };
+            let mut checked = 0usize;
+            for body in bodies {
+                // A changed side, so that both versions' blocks are drawn.
+                let changed = body.replace("one", "uno");
+                let (boxes, _, tasks) = drawn(body, &changed);
+                assert!(!boxes.is_empty() && tasks == boxes.len(), "{body:?}");
+                for (old_defines, new_defines) in [(true, false), (false, true), (true, true)] {
+                    let def = |on: bool| if on { "\n[/]: /u\n" } else { "" };
+                    let old_src = format!("{body}{}", def(old_defines));
+                    let new_src = format!("{changed}{}", def(new_defines));
+                    let (got, all, got_tasks) = drawn(&old_src, &new_src);
+                    assert_eq!(got, boxes, "{old_src:?} -> {new_src:?}");
+                    assert_eq!(got_tasks, tasks, "{old_src:?} -> {new_src:?}");
+                    assert!(!all.contains("(/u)"), "{old_src:?} -> {new_src:?}: {all}");
+                    checked += 1;
+                }
+            }
+            assert_eq!(checked, 15);
         }
 
         /// An `ImagePlacement.line` recorded for a block that survives unchanged (`Equal`) still

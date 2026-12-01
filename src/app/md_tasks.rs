@@ -3,7 +3,12 @@
 //! in-app editor: the write happens only after re-scanning the current file and confirming the
 //! target marker still matches what is on screen, so it cannot clobber a concurrent external edit.
 
+use super::md_render::front_matter_lines;
 use super::*;
+use crate::preview::markdown::render::reparsed_alert_body;
+use crate::preview::markdown::{is_task_space, is_task_state, normalize_task_state};
+use konoma_markdown_core::model::{BlockKind, Doc};
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
 impl App {
     /// Space/Enter on a focused checkbox: cycle its state to the next entry of the document's `task_states` option
@@ -22,14 +27,20 @@ impl App {
     /// and state characters stayed equal, silently writing the wrong line) cannot recur, because there
     /// is no second count left to *agree by coincidence*.
     ///
-    /// What **is** still verified, at write time, is genuinely position-based, not count-based: the
-    /// external-edit safety net principle #3 calls for.
+    /// What **is** still verified, at write time, is position-based too:
     ///   1. `state_at` → `(line, byte offset within that line)` in `pre_src` (`byte_to_line_offset`);
     ///   2. follow `pre_origin` back to the body line that line came from — a line a pre-pass invented
-    ///      (the footnotes section, the tail of a `<br>` split) has no origin at all;
-    ///   3. require that body line, **read fresh from disk right now**, to be byte-identical up to
-    ///      and including the state char, which both proves the byte offset transfers verbatim and
-    ///      catches an external edit since the render.
+    ///      (the footnotes section, the tail of a `<br>` split) has no origin at all — and add the
+    ///      front matter lines taken off above the body when it was drawn;
+    ///   3. require the line of the file that would be rewritten, **read fresh from disk right now**,
+    ///      to be byte-identical up to and including the state char, which both proves the byte offset
+    ///      transfers verbatim and catches an external edit since the render, and to hold a checkbox
+    ///      there (`is_checkbox_state`) — steps 1 to 3 are `DrawnText::write_target`;
+    ///   4. require the file's own bytes, all of them after the front matter, to have a task box
+    ///      there as pulldown-cmark reads them (`task_box_reading`). Nothing the renderer does to the text before parsing
+    ///      it is applied here, and neither is the display cap;
+    ///   5. require the text on screen (`pre_src`) to take its box by the same reading: directly,
+    ///      or through as many re-read bodies (`<details>`, alert) as the file does.
     ///
     /// Anything that cannot be matched refuses (principle #3) — refusing costs the reader one
     /// keypress, writing to the wrong line costs them their file.
@@ -67,8 +78,7 @@ impl App {
         let states = opts.task_states.clone();
 
         // Read the full text once: the write is done against the full text (writing back a
-        // truncated prefix would blow away the end of the file). Only the verification below is
-        // matched to the range the renderer actually saw.
+        // truncated prefix would blow away the end of the file).
         let full_src = match std::fs::read_to_string(&path) {
             Ok(s) => s,
             Err(e) => {
@@ -79,54 +89,27 @@ impl App {
                 return;
             }
         };
-        // The renderer (`build_decorated`) only sees the prefix truncated by `preview::text::load`'s
-        // cap (MAX_BYTES/MAX_LINES). Premise: this prefix's byte positions match the raw file's from
-        // the start, so the (line, state_off) obtained below also holds for `full_src` — writing only
-        // against `full_src` keeps both safely consistent.
-        let (capped_lines, _) = crate::preview::text::cap_lines(full_src.as_bytes());
-        let capped = capped_lines.join("\n");
-        // The renderer also strips front matter from the body before drawing it (it isn't treated as
-        // a task). Strip it with the same rule and add the removed line count back onto the found
-        // line number as an offset (offset=0 if there's no front matter / the setting is OFF, so
-        // nothing is stripped).
-        let (front_matter, body) = if opts.front_matter {
-            crate::preview::markdown::strip_front_matter(&capped)
-        } else {
-            (None, capped.clone())
-        };
-        let line_offset = if front_matter.is_some() {
-            capped.lines().count().saturating_sub(body.lines().count())
-        } else {
-            0
-        };
         let Some(cache) = self.md_cache.as_ref() else {
             self.flash = Some(crate::i18n::tr(self.lang, crate::i18n::Msg::TaskFileChanged).into());
             self.reload_preview();
             return;
         };
-        let matched = crate::preview::markdown::byte_to_line_offset(&cache.pre_src, byte_off)
-            .and_then(|(line, off)| {
-                let on_screen = cache.pre_src.split('\n').nth(line)?;
-                // The char this render pass recorded at `byte_off` — always `md_items[f]`'s own
-                // `state` by construction (same cache, same build), read fresh off `pre_src` rather
-                // than trusted blind, so a `Writer`/scanner bug that ever let the two drift would show
-                // up as a refusal here, not a write to the wrong byte.
-                let cur = on_screen.get(off..)?.chars().next()?;
-                let origin = cache.pre_origin.get(line).copied().flatten()?;
-                let body_lines: Vec<&str> = body.lines().collect();
-                let on_disk_line = body_lines.get(origin).copied()?;
-                // The write replaces exactly one character at `off`, so what has to hold is that the
-                // bytes up to and including it are the same in both texts — not that the whole line
-                // is. A pre-pass may legitimately rewrite the line's *tail* (`- [ ] a[^1]` is drawn as
-                // `- [ ] a¹`, `<kbd>x</kbd>` becomes a keycap), and demanding whole-line equality would
-                // refuse those perfectly ordinary checkboxes. Nothing can rewrite the part before the
-                // marker: a task line is indentation, a bullet, then the brackets, so there is no
-                // construct there to rewrite — and comparing the prefix explicitly means the write is
-                // safe even if that ever stopped being true.
-                let end = off + cur.len_utf8();
-                let (a, b) = (on_screen.get(..end)?, on_disk_line.get(..end)?);
-                (a == b).then_some((origin + line_offset, off, cur))
-            });
+        let disk: Vec<&str> = full_src.split('\n').collect();
+        let drawn = DrawnText {
+            pre_src: &cache.pre_src,
+            pre_origin: &cache.pre_origin,
+            body_line_offset: cache.body_line_offset,
+        };
+        let matched = drawn.write_target(byte_off, &disk, &states).filter(|&at| {
+            // The text on screen (it holds no front matter) and the file must both have a box
+            // there, and read it the same way.
+            let on_screen = crate::preview::markdown::byte_to_line_offset(drawn.pre_src, byte_off)
+                .and_then(|(line, off)| {
+                    task_box_reading(drawn.pre_src, false, opts.alerts, (line, off, at.2))
+                });
+            on_screen.is_some()
+                && on_screen == task_box_reading(&full_src, opts.front_matter, opts.alerts, at)
+        });
         let Some((line_no, state_off, cur)) = matched else {
             self.flash = Some(crate::i18n::tr(self.lang, crate::i18n::Msg::TaskFileChanged).into());
             self.reload_preview();
@@ -138,10 +121,14 @@ impl App {
             state: cur,
         };
         let loc = &loc;
-        let next = match states
-            .iter()
-            .position(|s| norm_state(*s) == norm_state(cur))
-        {
+        // The exact character first: a space and a tab compare equal once normalized, and a list
+        // holding both would otherwise stay on the first of them for ever.
+        let position = states.iter().position(|&s| s == cur).or_else(|| {
+            states
+                .iter()
+                .position(|s| normalize_task_state(*s) == normalize_task_state(cur))
+        });
+        let next = match position {
             Some(i) => states[(i + 1) % states.len()],
             None => states[0], // normalize an out-of-array state to the first entry
         };
@@ -169,11 +156,266 @@ impl App {
     }
 }
 
-/// `X` and `x` are the same checked state (GFM treats them identically).
-fn norm_state(c: char) -> char {
-    if c == 'X' {
-        'x'
-    } else {
-        c
+/// What a render pass says about the text it parsed, as far as tracing a checkbox to the file goes.
+pub(super) struct DrawnText<'a> {
+    /// The text the renderer parsed.
+    pub(super) pre_src: &'a str,
+    /// Per line of `pre_src`, the body line it came from.
+    pub(super) pre_origin: &'a [Option<usize>],
+    /// Lines of front matter above that body.
+    pub(super) body_line_offset: usize,
+}
+
+impl DrawnText<'_> {
+    /// Where in the file the checkbox whose state character is at `byte` of `pre_src` would be
+    /// written: (file line, byte in that line, state). `None` when it has no such place: a line a
+    /// pre-pass invented has no origin, the line on disk differs up to the state character, or no
+    /// checkbox is there.
+    pub(super) fn write_target(
+        &self,
+        byte: usize,
+        disk: &[&str],
+        states: &[char],
+    ) -> Option<(usize, usize, char)> {
+        let (line, off) = crate::preview::markdown::byte_to_line_offset(self.pre_src, byte)?;
+        let drawn_line = self.pre_src.get(byte - off..)?.split('\n').next()?;
+        // Read off `pre_src` rather than trusting the record's own copy of the char, so a record
+        // that drifted shows up as a refusal, not a write to the wrong byte.
+        let cur = drawn_line.get(off..)?.chars().next()?;
+        // An invented line stops here, so it can never stand for a line above the body.
+        let origin = self.pre_origin.get(line).copied().flatten()?;
+        // Everything below checks the very line that would be rewritten, whole: not the capped or
+        // front-matter-stripped text the renderer saw.
+        let line_no = origin + self.body_line_offset;
+        let on_disk_line = disk.get(line_no)?;
+        // The write replaces exactly one character at `off`, so what has to hold is that the bytes
+        // up to and including it are the same in both texts — not that the whole line is. A
+        // pre-pass may legitimately rewrite the line's *tail* (`- [ ] a[^1]` is drawn as
+        // `- [ ] a¹`, `<kbd>x</kbd>` becomes a keycap), and demanding whole-line equality would
+        // refuse those perfectly ordinary checkboxes.
+        let end = off + cur.len_utf8();
+        // Matching prefixes only say the two texts agree there, not that a checkbox is there: a
+        // wrong position agrees with itself too.
+        (drawn_line.get(..end)? == on_disk_line.get(..end)?
+            && is_checkbox_state(on_disk_line, off, states))
+        .then_some((line_no, off, cur))
+    }
+}
+
+/// Whether the character at byte `off` of the whole line on disk is a task state between its
+/// brackets, with the `]` ending the marker. Nothing else may ever be overwritten.
+fn is_checkbox_state(line: &str, off: usize, states: &[char]) -> bool {
+    let (Some(before), Some(rest)) = (line.get(..off), line.get(off..)) else {
+        return false;
+    };
+    let mut rest = rest.chars();
+    let Some(state) = rest.next() else {
+        return false;
+    };
+    before.ends_with('[')
+        && rest.next() == Some(']')
+        && rest.next().is_none_or(|c| c == '\r' || is_task_space(c))
+        && is_task_state(state, states)
+}
+
+/// How many bodies read again (`<details>` without blank lines, alert), one inside another, are
+/// followed.
+const MAX_BODY_DEPTH: usize = 64;
+
+/// How `src` reads the task box whose state character is at byte `off` of line `line_no`: `None`
+/// when it has none there, else how many bodies were read again to find it (0: a box
+/// of the text itself). A box is not in the front matter, and only the lines after the front matter
+/// are parsed. Its `[` is the first thing a bullet item
+/// holds, as pulldown-cmark reads those bytes with the preview's parser options, and the only blocks
+/// around it are quotes, lists, items and paragraphs. Two bodies the preview parses on their own
+/// are read again by the same rule, and nothing outside them. One is the body of a `<details>`
+/// written without blank lines, which is raw HTML in the file and which the preview reads as
+/// Markdown, as far as the renderer's block model says it reaches (`details_body`). The other is an
+/// alert body the preview parses without its quote markers (`reparsed_alert_body`, only with
+/// `alerts` on), where a box is refused for its tab columns alone while the markers are there: the
+/// preview counts those columns without them. The guarantee is that a write changes only the state character of the box selected on screen;
+/// whether an HTML reading of the file would take that byte for an attribute value or hidden
+/// content is not judged.
+/// The texts read here come from the event stream alone (no tree, no recursion), so nesting depth
+/// costs no stack.
+pub(super) fn task_box_reading(
+    src: &str,
+    front_matter: bool,
+    alerts: bool,
+    (line_no, off, _): (usize, usize, char),
+) -> Option<usize> {
+    // The screen parses the text without its front matter, so the same text is read here: what
+    // the front matter holds (an open comment, a fence, ...) must not change how the body reads.
+    let skip = front_matter_lines(src, front_matter);
+    let line_no = line_no.checked_sub(skip)?;
+    let src = src.get(
+        src.split('\n')
+            .take(skip)
+            .map(|l| l.len() + 1)
+            .sum::<usize>()..,
+    )?;
+    let line_start: usize = src.split('\n').take(line_no).map(|l| l.len() + 1).sum();
+    let mut at = (line_start + off).checked_sub(1)?;
+    let mut text = std::borrow::Cow::Borrowed(src);
+    // The file itself, then one more reading per body.
+    for depth in 0..=MAX_BODY_DEPTH {
+        let (body, inside) = match read_at(&text, at) {
+            ReadAt::TaskBox => return Some(depth),
+            ReadAt::Other => return None,
+            ReadAt::TabbedAway if alerts => reparsed_alert_body(&text, at)?,
+            ReadAt::TabbedAway => return None,
+            ReadAt::Html(block) => {
+                let (body, inside) = block.details_body(at)?;
+                (block.text.get(body)?.to_string(), inside)
+            }
+        };
+        text = std::borrow::Cow::Owned(body);
+        at = inside;
+    }
+    None
+}
+
+/// What one parse of a text says about the `[` at a byte of it.
+enum ReadAt {
+    /// The first content of a bullet item.
+    TaskBox,
+    /// The first content of a bullet item but for the columns its tabs span, which make it
+    /// indented code (`tabs_to_indented_code`).
+    TabbedAway,
+    /// Inside a block of raw HTML.
+    Html(HtmlText),
+    Other,
+}
+
+fn read_at(text: &str, at: usize) -> ReadAt {
+    let mut item = false;
+    let mut tabbed = false;
+    let mut html: Option<HtmlText> = None;
+    let options = konoma_markdown_core::model::parse_options();
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+        if let Some(block) = html.as_mut() {
+            match event {
+                Event::Html(piece) | Event::Text(piece) => block.push(text, &piece, range),
+                Event::End(TagEnd::HtmlBlock) => break,
+                _ => {}
+            }
+            continue;
+        }
+        // Events come in the order they start: nothing from here on can hold the byte.
+        if range.start > at {
+            break;
+        }
+        let covers = range.contains(&at);
+        match event {
+            Event::Start(Tag::Item) => {
+                if let Some(marker_end) = bracket_opens_item(text, range.start, at) {
+                    if tabs_to_indented_code(text, marker_end, at) {
+                        tabbed = true;
+                    } else {
+                        item = true;
+                    }
+                }
+            }
+            Event::Start(Tag::HtmlBlock) if covers => html = Some(HtmlText::default()),
+            // What may be around a box: these blocks (and items) and inline spans. Any other
+            // block that holds the byte (a table, a heading, code, metadata, ...) refuses.
+            Event::Start(
+                Tag::BlockQuote(_)
+                | Tag::List(_)
+                | Tag::Paragraph
+                | Tag::Emphasis
+                | Tag::Strong
+                | Tag::Strikethrough
+                | Tag::Superscript
+                | Tag::Subscript
+                | Tag::Link { .. }
+                | Tag::Image { .. },
+            ) => {}
+            Event::Start(_) | Event::Code(_) | Event::Html(_) | Event::InlineHtml(_) if covers => {
+                return ReadAt::Other;
+            }
+            _ => {}
+        }
+    }
+    match html {
+        Some(block) => ReadAt::Html(block),
+        None if item => ReadAt::TaskBox,
+        None if tabbed => ReadAt::TabbedAway,
+        None => ReadAt::Other,
+    }
+}
+
+/// Where the bullet ends, when the item whose range starts at `start` has one followed, after
+/// spaces and tabs only, by the `[` at byte `at`. The range can begin before the bullet
+/// (indentation, a blank line, the `>` of a quote).
+fn bracket_opens_item(text: &str, start: usize, at: usize) -> Option<usize> {
+    let from = text.get(start..)?;
+    let marker = from.trim_start_matches([' ', '\t', '\r', '\n', '>']);
+    let after = marker.strip_prefix(['-', '*', '+'])?;
+    let content = after.trim_start_matches([' ', '\t']);
+    (content.len() < after.len() && content.starts_with('[') && text.len() - content.len() == at)
+        .then(|| text.len() - after.len())
+}
+
+/// Whether the whitespace from `from` to `to`, after a bullet, holds a tab and spans five columns
+/// or more (tab stops of four, counted from the line's start). That is indented code in the item,
+/// but pulldown-cmark reports a task marker there for some of these.
+fn tabs_to_indented_code(text: &str, from: usize, to: usize) -> bool {
+    let (Some(head), Some(gap)) = (text.get(..from), text.get(from..to)) else {
+        return true;
+    };
+    let column = |start: usize, s: &str| {
+        s.chars().fold(
+            start,
+            |c, ch| if ch == '\t' { c / 4 * 4 + 4 } else { c + 1 },
+        )
+    };
+    // A lone CR ends a line too.
+    let marker_end = column(0, &head[head.rfind(['\n', '\r']).map_or(0, |i| i + 1)..]);
+    gap.contains('\t') && column(marker_end, gap) - marker_end >= 5
+}
+
+/// The content of one HTML block, without the markers of the containers around it, and where each
+/// of its pieces stands in the text it was read from.
+#[derive(Default)]
+struct HtmlText {
+    text: String,
+    /// `(start in `text`, start in the parsed text, length)`.
+    pieces: Vec<(usize, usize, usize)>,
+}
+
+impl HtmlText {
+    fn push(&mut self, source: &str, piece: &str, range: std::ops::Range<usize>) {
+        // A piece the parser made up (what is left of a split tab) stands nowhere.
+        if source.get(range.clone()) == Some(piece) {
+            self.pieces
+                .push((self.text.len(), range.start, piece.len()));
+        }
+        self.text.push_str(piece);
+    }
+
+    /// The body of the `<details>` this block is, as the renderer draws it, and where the byte at
+    /// `at` of the parsed text stands in that body. The range is the block model's own
+    /// `glued_body`, the one the renderer parses again. `None` when the model sees no such body
+    /// here, and when `at` is outside it (in the tags, or past the closing one).
+    ///
+    /// `Doc::parse` recurses with nesting, but what it is given here is the content of one HTML
+    /// block, which reads as that one HTML block again: its tree is a single leaf.
+    fn details_body(&self, at: usize) -> Option<(std::ops::Range<usize>, usize)> {
+        let doc = Doc::parse(&self.text);
+        let BlockKind::Details {
+            glued_body: Some(body),
+            ..
+        } = &doc.blocks.first()?.kind
+        else {
+            return None;
+        };
+        let &(here, from, _) = self
+            .pieces
+            .iter()
+            .find(|&&(_, from, len)| (from..from + len).contains(&at))?;
+        let here = here + (at - from);
+        body.contains(&here)
+            .then(|| (body.clone(), here - body.start))
     }
 }

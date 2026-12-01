@@ -12701,7 +12701,12 @@ L0091 style=fg=-,bg=-,mod=- align=-
   s11 fg=-,bg=-,mod=- " "
   s12 fg=-,bg=-,mod=- "カスタム状態の巡回もできる（"
   s13 fg=white,bg=rgb(43,48,59),mod=- "[/]"
-  s14 fg=-,bg=-,mod=- " のままブラケット表示）。"
+  s14 fg=-,bg=-,mod=- " のままブラケット表示）。箇条書き項目の先頭では、"
+  s15 fg=-,bg=-,mod=- " "
+  s16 fg=white,bg=rgb(43,48,59),mod=- "[/]: url"
+  s17 fg=-,bg=-,mod=- " の定義があってもチェックボックスになる（そこをリンクにするなら "
+  s18 fg=white,bg=rgb(43,48,59),mod=- "[/][]"
+  s19 fg=-,bg=-,mod=- "）。"
 L0092 style=fg=-,bg=-,mod=- align=-
 L0093 style=fg=cyan,bg=-,mod=B align=-
   s00 fg=-,bg=-,mod=- "HTML ブロック"
@@ -13377,7 +13382,13 @@ L0091 style=fg=-,bg=-,mod=- align=-
   s09 fg=white,bg=rgb(43,48,59),mod=- "[\" \", \"/\", \"x\"]"
   s10 fg=-,bg=-,mod=- " (shown as "
   s11 fg=white,bg=rgb(43,48,59),mod=- "[/]"
-  s12 fg=-,bg=-,mod=- " in brackets)."
+  s12 fg=-,bg=-,mod=- " in brackets). At the start of a bullet item such a state is"
+  s13 fg=-,bg=-,mod=- " "
+  s14 fg=-,bg=-,mod=- "always a checkbox, even if a "
+  s15 fg=white,bg=rgb(43,48,59),mod=- "[/]: url"
+  s16 fg=-,bg=-,mod=- " definition exists; write "
+  s17 fg=white,bg=rgb(43,48,59),mod=- "[/][]"
+  s18 fg=-,bg=-,mod=- " for a link there."
 L0092 style=fg=-,bg=-,mod=- align=-
 L0093 style=fg=cyan,bg=-,mod=B align=-
   s00 fg=-,bg=-,mod=- "HTML blocks"

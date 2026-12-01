@@ -1370,6 +1370,30 @@ fn e2e_markdown_checkbox_enter_toggles_file() {
 }
 
 #[test]
+fn e2e_markdown_checkbox_in_a_reparsed_body_toggles_that_checkbox() {
+    // Both bodies are parsed a second time to be drawn; the position written back must still be a
+    // position in the file. Each has one focusable item before the checkbox or none.
+    for (body, tabs) in [
+        (
+            "# title\n\nintro paragraph here\n\n<details open>\n<summary>s</summary>\n- [ ] task\n</details>\n",
+            2,
+        ),
+        (
+            "# title\n\nintro paragraph here\n\n> [!NOTE]\n> lead\n> - [ ] task\n",
+            1,
+        ),
+    ] {
+        let (mut s, dir) = md_preview(Config::default(), "reparsed_task", body);
+        for _ in 0..tabs {
+            s.tab();
+        }
+        s.enter();
+        let after = std::fs::read_to_string(dir.join("reparsed_task.md")).unwrap();
+        assert_eq!(after, body.replace("[ ]", "[x]"));
+    }
+}
+
+#[test]
 fn e2e_csv_table_cell_navigation() {
     let dir = sandbox("csv_nav");
     seed_files(&dir);
@@ -14338,8 +14362,8 @@ fn e2e_task_toggle_works_inside_a_plain_blockquote() {
 /// always starts `"N. "`, a digit, never a bullet — see either's own doc comment). A document
 /// mixing an ordered task list *ahead of* an unordered one therefore recorded a "ghost" entry for
 /// every invisible ordered checkbox, shifting every later, real, on-screen checkbox's own ordinal
-/// down by one in `RenderOut::tasks` — `build_md_items`'s "Nth sentinel found on screen ==
-/// `task_marks[N]`" pairing (see that field's own doc comment) then handed the **visible**
+/// down by one in `RenderOut::tasks` — pairing markers with records by counting (since replaced:
+/// each marker now carries its record number) then handed the **visible**
 /// checkbox's own Tab-focus/`Space`-toggle the **invisible** ordered item's own byte offset
 /// instead: pressing `Space` on the one checkbox actually on screen silently edited a *different*
 /// line of the file. Found live on exactly this shape (2026-08), reproduced here byte-for-byte:

@@ -16372,8 +16372,8 @@ fn md_code_block_copy_is_byte_exact_across_the_corpus() {
 /// ordered-item marker line always starts `"N. "`, a digit, never a bullet — see either's own doc
 /// comment). A document mixing an ordered task list *ahead of* an unordered one therefore recorded a
 /// "ghost" entry for every invisible ordered checkbox, shifting every later, real, on-screen
-/// checkbox's own ordinal down by one in `RenderOut::tasks` — `build_md_items`'s "Nth sentinel found
-/// on screen == `task_marks[N]`" pairing (see that field's own doc comment) then handed the
+/// checkbox's own ordinal down by one in `RenderOut::tasks` — pairing markers with records by
+/// counting (since replaced: each marker now carries its record number) then handed the
 /// **visible** checkbox's own Tab-focus/`Space`-toggle the **invisible** ordered item's own byte
 /// offset instead: pressing `Space` on the one checkbox actually on screen silently edited a
 /// *different* line of the file — the "toggle writes to the wrong line while the checkbox count
@@ -23247,4 +23247,2215 @@ fn jj_follow_result_does_not_interrupt_the_project_canvas() {
         "a late follow result must not replace the project canvas with a diff"
     );
     assert!(!app.is_git_diff_preview());
+}
+
+/// Containers a Markdown body can sit in. The "glued" ones are the shapes whose body the renderer
+/// has to parse a second time (`<details>` with no blank line, an alert whose header is glued to
+/// its first line); the others are the controls rendered from the one whole-document parse.
+fn reparse_containers(body: &str) -> Vec<(&'static str, String)> {
+    let quoted = |s: &str| -> String { s.lines().map(|l| format!("> {l}\n")).collect() };
+    let indented = |s: &str| -> String { s.lines().map(|l| format!("  {l}\n")).collect() };
+    let glued = format!("<details open>\n<summary>s</summary>\n{body}</details>\n");
+    let glued_open_summary = format!("<details open>\n<summary>s\n{body}</details>\n");
+    let glued_no_summary = format!("<details open>\n{body}</details>\n");
+    let spaced = format!("<details open>\n<summary>s</summary>\n\n{body}\n</details>\n");
+    let glued_alert = format!("> [!NOTE]\n{}", quoted(&format!("lead 日本\n{body}")));
+    let spaced_alert = format!("> [!NOTE]\n>\n{}", quoted(body));
+    vec![
+        ("plain", body.to_string()),
+        ("glued details", glued.clone()),
+        ("glued details, unclosed summary", glued_open_summary),
+        ("glued details, no summary", glued_no_summary),
+        ("spaced details", spaced),
+        ("glued alert", glued_alert.clone()),
+        ("spaced alert", spaced_alert),
+        (
+            "glued alert in a list item",
+            format!("- item\n\n{}", indented(&glued_alert)),
+        ),
+        (
+            "glued details in a list item",
+            format!("- item\n\n{}", indented(&glued)),
+        ),
+        (
+            "glued details in a glued alert",
+            format!("> [!NOTE]\n{}", quoted(&format!("lead\n{glued}"))),
+        ),
+        (
+            "glued alert in glued details",
+            format!("<details open>\n<summary>s</summary>\n{glued_alert}</details>\n"),
+        ),
+        (
+            "glued alert in spaced details",
+            format!("<details open>\n<summary>s</summary>\n\n{glued_alert}\n</details>\n"),
+        ),
+        (
+            "glued details in spaced details",
+            format!("<details open>\n<summary>o</summary>\n\n{glued}\n</details>\n"),
+        ),
+        ("glued alert in a quote", quoted(&glued_alert)),
+    ]
+}
+
+/// What surrounds the container: text before it (so a body-relative offset points somewhere else)
+/// and a checkbox after it (so a mis-paired record shows up).
+fn reparse_documents(body: &str) -> Vec<(String, String)> {
+    let heads = [
+        ("bare", ""),
+        ("heading", "# title\n\nintro paragraph here\n\n"),
+        (
+            "CJK, table, footnote",
+            "# 見出し\n\n本文の段落[^1]。\n\n| a | b |\n|---|---|\n| 一 | 二 |\n\n[^1]: 脚注\n\n",
+        ),
+        (
+            "front matter",
+            "---\ntitle: t\ntags:\n  - one\n---\n\n# title\n\n",
+        ),
+    ];
+    let mut out = Vec::new();
+    for (container, text) in reparse_containers(body) {
+        for (head_name, head) in heads {
+            let lf = format!("{head}{text}\nafter\n\n- [ ] tail\n");
+            for (eol_name, src) in [("LF", lf.clone()), ("CRLF", lf.replace('\n', "\r\n"))] {
+                out.push((format!("{container} / {head_name} / {eol_name}"), src));
+            }
+        }
+    }
+    out
+}
+
+fn open_reparse_doc(root: &std::path::Path, cfg: Config) -> App {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    let mut app = App::new(root.to_path_buf(), cfg).unwrap();
+    app.tab.selected = app
+        .tab
+        .entries
+        .iter()
+        .position(|e| e.path.ends_with("doc.md"))
+        .unwrap();
+    app.tree_activate().unwrap();
+    let mut term = Terminal::new(TestBackend::new(100, 60)).unwrap();
+    term.draw(|fr| crate::ui::render(fr, &mut app)).unwrap();
+    app
+}
+
+/// Whether the renderer reads `body` in `container` as Markdown. In the two other cases it is part
+/// of an HTML block that runs to the next blank line, so nothing in it is a task or a code block.
+fn is_read_as_markdown(container: &str, body: &str) -> bool {
+    let container = container.split(" / ").next().unwrap();
+    let raw = matches!(
+        container,
+        "glued details, unclosed summary" | "glued details in spaced details"
+    );
+    !raw || body.contains("\n\n")
+}
+
+/// Every checkbox written `[ ]` in a document, toggled one at a time through the real preview:
+/// the whole file afterwards must be the original with exactly that `[ ]` turned into `[x]`.
+#[test]
+fn md_task_toggle_in_a_reparsed_body_writes_that_checkbox_only() {
+    let dir = unique_tmp("konoma_task_reparsed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.canonicalize().unwrap();
+    let f = root.join("doc.md");
+    let bodies = [
+        "- [ ] a\n- [ ] 日本語 b\n",
+        "- [ ] a\n  - [ ] 子\n* [ ] c\n",
+        "text\n\n- [ ] loose\n\n- [ ] 二つ目\n",
+    ];
+    let mut failures = Vec::new();
+    let mut toggled = 0usize;
+    for body in bodies {
+        for (name, src) in reparse_documents(body) {
+            let mut boxes: Vec<usize> = src.match_indices("[ ]").map(|(i, _)| i).collect();
+            if !is_read_as_markdown(&name, body) {
+                // Only the checkbox after the container is a task.
+                boxes.drain(..boxes.len() - 1);
+            }
+            std::fs::write(&f, &src).unwrap();
+            let app = open_reparse_doc(&root, Config::default());
+            let items: Vec<usize> = app
+                .md_items
+                .iter()
+                .enumerate()
+                .filter(|(_, it)| matches!(it.kind, MdItemKind::Task { .. }))
+                .map(|(i, _)| i)
+                .collect();
+            if items.len() != boxes.len() {
+                failures.push(format!(
+                    "{name}: {} focusable of {} in {body:?}",
+                    items.len(),
+                    boxes.len()
+                ));
+                continue;
+            }
+            for (item, at) in items.into_iter().zip(boxes) {
+                std::fs::write(&f, &src).unwrap();
+                let mut app = open_reparse_doc(&root, Config::default());
+                app.tab.focused_item = Some(item);
+                app.md_toggle_focused_task();
+                let mut expected = src.clone();
+                expected.replace_range(at..at + 3, "[x]");
+                let after = std::fs::read_to_string(&f).unwrap();
+                toggled += 1;
+                if after != expected {
+                    failures.push(format!("{name} @{at}: {src:?} -> {after:?}"));
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    assert!(toggled > 600, "only {toggled} checkboxes were toggled");
+}
+
+/// The code copy target is text, not a position, but it is read out of the same re-parsed body:
+/// the container must not change what is copied (no quote markers, no lost indentation).
+#[test]
+fn md_code_copy_in_a_reparsed_body_is_the_code_itself() {
+    let dir = unique_tmp("konoma_code_reparsed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.canonicalize().unwrap();
+    let f = root.join("doc.md");
+    let body = "```text\ncode 日本\n    indented\n> not a quote\n```\n";
+    let mut failures = Vec::new();
+    for (name, src) in reparse_documents(body) {
+        std::fs::write(&f, &src).unwrap();
+        let mut app = open_reparse_doc(&root, Config::default());
+        let items: Vec<usize> = app
+            .md_items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| matches!(it.kind, MdItemKind::CodeBlock { .. }))
+            .map(|(i, _)| i)
+            .collect();
+        if items.len() != usize::from(is_read_as_markdown(&name, body)) {
+            failures.push(format!("{name}: {} code blocks", items.len()));
+            continue;
+        }
+        let Some(&item) = items.first() else {
+            continue;
+        };
+        app.tab.focused_item = Some(item);
+        let copied = app.focused_code_text().unwrap_or_default();
+        let copied = copied.replace("\r\n", "\n");
+        if copied.trim_end() != "code 日本\n    indented\n> not a quote" {
+            failures.push(format!("{name}: {copied:?}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Text that is drawn like `- [ ]` but is not a task (raw HTML, an escaped or code-span bracket)
+/// must not become a checkbox: it would take the place of the next real one.
+#[test]
+fn md_task_lookalike_text_does_not_shift_the_checkbox_below_it() {
+    let dir = unique_tmp("konoma_task_lookalike");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.canonicalize().unwrap();
+    let f = root.join("doc.md");
+    let lookalikes = [
+        "<div>\n- [ ] raw\n</div>\n",
+        "<details open>\n<summary>s\n- [ ] raw\n</details>\n",
+        "- \\[ ] escaped\n",
+        "- `[ ]` code span\n",
+        "- &#91; ] entity\n",
+        "\\- [ ] escaped bullet\n",
+        "> <div>\n> - [ ] raw in a quote\n> </div>\n",
+        "> [!NOTE]\n> <div>\n> - [ ] raw in an alert\n> </div>\n",
+    ];
+    let mut failures = Vec::new();
+    for lookalike in lookalikes {
+        let src = format!("{lookalike}\ntext\n\n- [ ] first\n- [/] custom\n");
+        std::fs::write(&f, &src).unwrap();
+        let mut cfg = Config::default();
+        cfg.ui.md_task_states = [" ", "x", "/"].map(String::from).to_vec();
+        let app = open_reparse_doc(&root, cfg.clone());
+        let items: Vec<usize> = app
+            .md_items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| matches!(it.kind, MdItemKind::Task { .. }))
+            .map(|(i, _)| i)
+            .collect();
+        if items.len() != 2 {
+            failures.push(format!("{lookalike:?}: {} checkboxes", items.len()));
+            continue;
+        }
+        std::fs::write(&f, &src).unwrap();
+        let mut app = open_reparse_doc(&root, cfg);
+        app.tab.focused_item = Some(items[0]);
+        app.md_toggle_focused_task();
+        let expected = src.replace("- [ ] first", "- [x] first");
+        let after = std::fs::read_to_string(&f).unwrap();
+        if after != expected {
+            failures.push(format!("{lookalike:?} -> {after:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Whatever position the render pass recorded, only a state character between `[` and `]` is ever
+/// overwritten.
+#[test]
+fn md_task_toggle_refuses_a_position_that_is_not_a_checkbox() {
+    let dir = unique_tmp("konoma_task_refuse");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.canonicalize().unwrap();
+    let f = root.join("doc.md");
+    let src = "# title [a] [ ) ( ] xx\n\n- [ ] task\n";
+    std::fs::write(&f, src).unwrap();
+    let real = src.find("- [ ]").unwrap() + 3;
+    let mut tried = 0usize;
+    for wrong in (0..src.len()).filter(|&i| i != real) {
+        let mut app = open_reparse_doc(&root, Config::default());
+        let item = app
+            .md_items
+            .iter()
+            .position(|it| matches!(it.kind, MdItemKind::Task { .. }))
+            .unwrap();
+        app.md_items[item].kind = MdItemKind::Task {
+            state: ' ',
+            state_at: Some(wrong),
+        };
+        app.tab.focused_item = Some(item);
+        app.md_toggle_focused_task();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), src, "offset {wrong}");
+        tried += 1;
+    }
+    assert_eq!(tried, src.len() - 1);
+}
+
+fn task_states_config() -> Config {
+    let mut cfg = Config::default();
+    cfg.ui.md_task_states = [" ", "x", "/"].map(String::from).to_vec();
+    cfg
+}
+
+fn task_items(app: &App) -> Vec<usize> {
+    app.md_items
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| matches!(it.kind, MdItemKind::Task { .. }))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Opens `src` as `root/doc.md`, toggles its `nth` checkbox and returns the file afterwards,
+/// together with the number of checkboxes on screen.
+fn toggle_nth_task(root: &std::path::Path, src: &str, nth: usize) -> (String, usize) {
+    let f = root.join("doc.md");
+    std::fs::write(&f, src).unwrap();
+    let mut app = open_reparse_doc(root, task_states_config());
+    let items = task_items(&app);
+    if let Some(&item) = items.get(nth) {
+        app.tab.focused_item = Some(item);
+        app.md_toggle_focused_task();
+    }
+    (std::fs::read_to_string(&f).unwrap(), items.len())
+}
+
+fn task_tmp(name: &str) -> (crate::test_support::TmpDir, std::path::PathBuf) {
+    let dir = unique_tmp(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.canonicalize().unwrap();
+    (dir, root)
+}
+
+#[test]
+fn md_task_toggle_below_front_matter_ignores_trailing_blank_lines() {
+    let (_dir, root) = task_tmp("konoma_task_fm_blank");
+    let src = "---\ntitle: t\n---\n\n- [ ] task\nABCD\n\n\n";
+    let (after, boxes) = toggle_nth_task(&root, src, 0);
+    assert_eq!(boxes, 1);
+    assert_eq!(after, src.replace("[ ]", "[x]"));
+}
+
+#[test]
+fn md_task_toggle_writes_a_custom_state_that_has_a_reference_definition() {
+    let (_dir, root) = task_tmp("konoma_task_refdef");
+    let src = "- [/] custom\n- [ ] visible\n\n[/]: /url\n";
+    let (after, boxes) = toggle_nth_task(&root, src, 0);
+    assert_eq!(boxes, 2);
+    assert_eq!(after, src.replace("[/] custom", "[ ] custom"));
+}
+
+#[test]
+fn md_task_toggle_accepts_tabs_in_and_before_the_brackets() {
+    let (_dir, root) = task_tmp("konoma_task_tab");
+    for (src, expected) in [
+        ("- [\t] tab\n", "- [x] tab\n"),
+        ("-\t[/] custom\n", "-\t[ ] custom\n"),
+        ("-\t[ ] gfm\n", "-\t[x] gfm\n"),
+        ("- [/]\r\n", "- [ ]\r\n"),
+    ] {
+        let (after, boxes) = toggle_nth_task(&root, src, 0);
+        assert_eq!(boxes, 1, "{src:?}");
+        assert_eq!(after, expected, "{src:?}");
+    }
+}
+
+#[test]
+fn md_task_toggle_refuses_a_box_that_only_the_display_cap_made() {
+    let (_dir, root) = task_tmp("konoma_task_cap");
+    let src = format!("<!--{}-->\n\n- [x]word", "a".repeat(1_048_562));
+    let (after, _) = toggle_nth_task(&root, &src, 0);
+    assert!(after == src, "tail: {:?}", &after[after.len() - 20..]);
+}
+
+/// The display cap falling at every byte of the last lines: whatever is on screen, a toggle either
+/// leaves the file alone or changes the one state character of a line that is a task on disk.
+#[test]
+fn md_task_toggle_at_every_cut_of_the_display_cap() {
+    let (_dir, root) = task_tmp("konoma_task_cuts");
+    let cap = konoma_widgets::text::MAX_BYTES;
+    let (mut toggled, mut checked) = (0usize, 0usize);
+    for (tail, is_task) in [
+        ("- [x]word", false),
+        ("- [ ] 日本 done", true),
+        ("- [/]日", false),
+        ("> - [x]word", false),
+        ("-\t[ ]\ttab", true),
+    ] {
+        let bracket = tail.find('[').unwrap();
+        for cut in 0..=tail.len() {
+            // `<!--` + filler + `-->\n\n` is `filler + 9` bytes.
+            let src = format!("<!--{}-->\n\n{tail}", "a".repeat(cap - cut - 9));
+            let (after, _) = toggle_nth_task(&root, &src, 0);
+            checked += 1;
+            if after == src {
+                continue;
+            }
+            let at = src.len() - tail.len() + bracket + 1;
+            assert!(is_task, "{tail:?} cut {cut} was written");
+            assert!(
+                after.len() == src.len()
+                    && after.as_bytes()[..at] == src.as_bytes()[..at]
+                    && after.as_bytes()[at + 1..] == src.as_bytes()[at + 1..],
+                "{tail:?} cut {cut}: more than the state changed"
+            );
+            toggled += 1;
+        }
+    }
+    assert!(checked >= 50, "only {checked} cuts");
+    assert!(toggled >= 10, "only {toggled} toggles");
+}
+
+/// Strips the `{c}` markers of a template: `[{c}]` is a checkbox that must be on screen, and the
+/// returned offsets are those of its state character. Brackets without braces must not be boxes.
+fn parse_task_template(template: &str) -> (String, Vec<usize>) {
+    let mut src = String::new();
+    let mut boxes = Vec::new();
+    let mut rest = template;
+    while let Some(i) = rest.find("[{") {
+        src.push_str(&rest[..i + 1]);
+        let mut chars = rest[i + 2..].chars();
+        let state = chars.next().unwrap();
+        boxes.push(src.len());
+        src.push(state);
+        rest = chars.as_str().strip_prefix('}').unwrap();
+    }
+    src.push_str(rest);
+    (src, boxes)
+}
+
+/// Documents combining front matter, trailing blank lines, line endings and containers: each box on
+/// screen is toggled in turn and the whole file compared.
+#[test]
+fn md_task_toggle_changes_one_state_char_across_document_shapes() {
+    let (_dir, root) = task_tmp("konoma_task_shapes");
+    let bodies = [
+        "- [{ }] plain\n- [{x}] done\n* [{X}] big\n+ [{/}] custom\n",
+        "- [{ }] task\nABCD",
+        "- [{/}] custom\n- [{ }] visible\n\n[/]: /url\n\ntext",
+        "- [{\t}] tab state\n-\t[{/}] tab gap\n-\t[{ }] gfm gap\n- [{ }]\ttab after\n- [{x}]",
+        "- [{ }] 日本語\n  - [{/}] 子の項目\n    - [{x}] 孫\n\n- [{ }] ゆるい",
+        "> - [{ }] quoted\n> - [{/}] 引用\n>\n> > - [{x}] twice",
+        "<details open>\n<summary>s</summary>\n- [{ }] packed\n- [{/}] 詰め\n</details>",
+        "> [!NOTE]\n> lead\n> - [{ }] alert\n> - [{/}] 注意",
+        "| [x] | [ ] |\n|---|---|\n| [/] | b |\n\n<table><tr><th>[x]</th><td>[ ]</td></tr></table>\n\n# [x]\n\n### [ ]\n\n- [{ }] below a table",
+        "- [ ]: not a task\n1. [ ] ordered\n-     [/] code\n- [/]word\n- [{ }] last[^n]\n\n[^n]: note",
+    ];
+    let heads = [
+        "",
+        "---\ntitle: t\n---\n\n",
+        "---\n---\n",
+        "---\na: 1\nb: 2\n...\n",
+    ];
+    let mut failures = Vec::new();
+    let mut toggled = 0usize;
+    for body in bodies {
+        for head in heads {
+            // No final newline, then zero to three blank lines.
+            for newlines in 0..5 {
+                let lf = format!("{head}{body}{}", "\n".repeat(newlines));
+                for (eol, template) in [("LF", lf.clone()), ("CRLF", lf.replace('\n', "\r\n"))] {
+                    let (src, boxes) = parse_task_template(&template);
+                    for (nth, &at) in boxes.iter().enumerate() {
+                        let (after, shown) = toggle_nth_task(&root, &src, nth);
+                        if shown != boxes.len() {
+                            failures.push(format!(
+                                "{src:?} {eol}: {shown} boxes, expected {}",
+                                boxes.len()
+                            ));
+                            break;
+                        }
+                        let next = match src[at..].chars().next().unwrap() {
+                            ' ' | '\t' => "x",
+                            'x' | 'X' => "/",
+                            _ => " ",
+                        };
+                        let mut expected = src.clone();
+                        expected.replace_range(at..at + 1, next);
+                        toggled += 1;
+                        if after != expected {
+                            failures.push(format!("{src:?} {eol} box {nth} -> {after:?}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures
+            .iter()
+            .take(30)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(toggled > 900, "only {toggled} checkboxes were toggled");
+}
+
+#[test]
+fn md_task_toggle_below_an_empty_link_label_writes_the_focused_box() {
+    let (_dir, root) = task_tmp("konoma_task_empty_label");
+    let src = "- [ ] [](/url)\n- [ ] second\n";
+    let (after, boxes) = toggle_nth_task(&root, src, 1);
+    assert_eq!(boxes, 2);
+    assert_eq!(after, "- [ ] [](/url)\n- [x] second\n");
+    let (after, _) = toggle_nth_task(&root, src, 0);
+    assert_eq!(after, "- [x] [](/url)\n- [ ] second\n");
+}
+
+/// A link that wrote no label takes nothing from what stands before it: the text and the box stay,
+/// the link shows its URL, and each link on screen opens its own target.
+#[test]
+fn md_empty_link_label_shows_the_url_and_takes_nothing_before_it() {
+    let (_dir, root) = task_tmp("konoma_empty_label");
+    let src = "see [](/one) and [two](/two)\n\n# head [](/three)\n\n- [ ] [](/four)\n\n> quoted [](/five)\n\n[a<br>](/six)\n\n[a  \n](/seven)\n";
+    std::fs::write(root.join("doc.md"), src).unwrap();
+    let mut app = open_reparse_doc(&root, Config::default());
+    let screen: String = app
+        .decorated_lines(100)
+        .iter()
+        .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+        .collect();
+    for kept in ["see ", "head ", "quoted "] {
+        assert!(screen.contains(kept), "{kept:?} in {screen:?}");
+    }
+    let links: Vec<String> = app
+        .md_items
+        .iter()
+        .filter_map(|it| match &it.kind {
+            MdItemKind::Link { target } => Some(target.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        links,
+        ["/one", "/two", "/three", "/four", "/five", "/six", "/seven"]
+    );
+    assert_eq!(task_items(&app).len(), 1);
+}
+
+/// Each marker names its own record, so a box that a later pass removed leaves the others pointing
+/// where they did; and the numbers never reach the lines that are drawn.
+#[test]
+fn md_task_items_follow_the_record_each_marker_carries() {
+    use crate::preview::markdown as md;
+    let src = "- [ ] one\n- [x] two\n\n> - [ ] three\n";
+    let (mut lines, _, extras) = md::render_markdown_with_images(
+        src,
+        60,
+        md::CodeStyle::default(),
+        "TwoDark",
+        false,
+        &[' ', 'x'],
+        &|_: &str, _: Option<u16>| md::ImageSlot::Unavailable,
+        &|_: &str| md::MermaidSlot::Text,
+        "mermaid",
+        true,
+        &|_: &str, _: bool| md::MathSlot::Raw,
+        false,
+    );
+    assert_eq!(extras.tasks.len(), 3);
+    let first = lines
+        .iter()
+        .position(|l| l.spans.iter().any(md::is_task_span))
+        .unwrap();
+    lines.remove(first);
+    let positions: Vec<Option<usize>> =
+        super::md_text::build_md_items(&lines, &[], &[], &[], &extras.tasks)
+            .into_iter()
+            .filter_map(|it| match it.kind {
+                MdItemKind::Task { state_at, .. } => Some(state_at),
+                _ => None,
+            })
+            .collect();
+    assert_eq!(
+        positions,
+        [Some(extras.tasks[1].1), Some(extras.tasks[2].1)]
+    );
+
+    let (_dir, root) = task_tmp("konoma_task_strip");
+    std::fs::write(root.join("doc.md"), src).unwrap();
+    let mut app = open_reparse_doc(&root, Config::default());
+    let drawn = app.decorated_lines(60);
+    let boxes: Vec<_> = drawn
+        .iter()
+        .flat_map(|l| l.spans.iter())
+        .filter(|s| md::is_task_span(s))
+        .collect();
+    assert_eq!(boxes.len(), 3);
+    assert!(boxes.iter().all(|s| s.style == md::task_marker_style()));
+}
+
+fn link_targets(app: &App) -> Vec<String> {
+    app.md_items
+        .iter()
+        .filter_map(|it| match &it.kind {
+            MdItemKind::Link { target } => Some(target.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Toggles the `nth` box until the state comes round again: each write changes the one character at
+/// `at` to the next state, and the file ends as it began.
+fn assert_full_task_cycle(root: &std::path::Path, src: &str, nth: usize, boxes: usize, at: usize) {
+    let states = [' ', 'x', '/'];
+    let first = src[at..].chars().next().unwrap();
+    let from = states.iter().position(|&s| s == first).unwrap();
+    let mut current = src.to_string();
+    for step in 1..=states.len() {
+        let (after, shown) = toggle_nth_task(root, &current, nth);
+        assert_eq!(shown, boxes, "step {step}");
+        let mut expected = src.to_string();
+        let next = states[(from + step) % states.len()];
+        expected.replace_range(at..at + 1, &next.to_string());
+        assert!(
+            after == expected,
+            "step {step}: wrong write: {:?}",
+            &after[..after.len().min(80)]
+        );
+        current = after;
+    }
+    assert!(current == src);
+}
+
+/// A definition that only a pre-pass makes valid, or that lies past the display cap, does not
+/// matter: `[c]` at the start of a bullet item is a checkbox and cycles like any other.
+#[test]
+fn md_task_custom_state_is_a_box_wherever_its_definition_hides() {
+    let (_dir, root) = task_tmp("konoma_task_refdef_hidden");
+    let sources = [
+        format!(
+            "- [/] link\n\n{}paragraph\n<br>\n[/]: /url\n",
+            "\n".repeat(5000)
+        ),
+        "<details open>\n<summary>s</summary>\n[/]: /url\n- [x] task\n</details>\n".to_string(),
+        format!("- [/] link\n\n{}[/]: /url\n", "\n".repeat(4998)),
+        format!(
+            "- [/] link\n\n<!--{}-->\n\n[/]: /url\n",
+            "a".repeat(konoma_widgets::text::MAX_BYTES)
+        ),
+    ];
+    for src in &sources {
+        let at = src.find("- [").unwrap() + 3;
+        assert_full_task_cycle(&root, src, 0, 1, at);
+    }
+}
+
+/// Every custom state, definition placement and list shape: the same boxes, writing the same
+/// bytes, as with no definition at all.
+#[test]
+fn md_task_custom_states_ignore_definitions_across_shapes() {
+    let (_dir, root) = task_tmp("konoma_task_refdef_matrix");
+    let mut cfg = Config::default();
+    let states = [' ', 'x', '/', 'a', '-'];
+    cfg.ui.md_task_states = states.map(String::from).to_vec();
+    let shapes = [
+        ("tight", "- [{S}] one\n- [{S}] two\n"),
+        ("loose", "- [{S}] one\n\n- [{S}] two\n"),
+        (
+            "details",
+            "<details open>\n<summary>s</summary>\n\n- [{S}] one\n\n</details>\n",
+        ),
+        (
+            "glued details",
+            "<details open>\n<summary>s</summary>\n- [{S}] one\n- [{S}] two\n</details>\n",
+        ),
+        ("alert", "> [!NOTE]\n> - [{S}] one\n> - [{S}] two\n"),
+        ("quote", "> - [{S}] one\n> - [{S}] two\n"),
+        ("nested", "- [{ }] p\n  - [{S}] one\n    - [{S}] two\n"),
+    ];
+    let past_cap = "\n".repeat(5000);
+    let mut toggled = 0usize;
+    let mut docs = 0usize;
+    for state in ['/', 'a', '-'] {
+        let def = format!("[{state}]: /url\n");
+        for (shape, body) in shapes {
+            let body = body.replace('S', &state.to_string());
+            let placed = [
+                ("none", body.clone()),
+                ("end", format!("{body}\n{def}")),
+                (
+                    "in details",
+                    format!("{body}\n<details>\n<summary>d</summary>\n\n{def}\n</details>\n"),
+                ),
+                ("outside, above", format!("{def}\n{body}")),
+                ("past the cap", format!("{body}\n{past_cap}{def}")),
+                ("after <br>", format!("{body}\npara\n<br>\n{def}")),
+                (
+                    "after <br> past the cap",
+                    format!("{body}\n{past_cap}para\n<br>\n{def}"),
+                ),
+            ];
+            for (placement, lf) in placed {
+                for template in [lf.clone(), lf.replace('\n', "\r\n")] {
+                    let what = format!("{state:?} {shape}, definition {placement}");
+                    let (src, boxes) = parse_task_template(&template);
+                    let f = root.join("doc.md");
+                    docs += 1;
+                    for (nth, &at) in boxes.iter().enumerate() {
+                        std::fs::write(&f, &src).unwrap();
+                        let mut app = open_reparse_doc(&root, cfg.clone());
+                        let items = task_items(&app);
+                        assert_eq!(items.len(), boxes.len(), "{what}");
+                        assert_eq!(link_targets(&app), Vec::<String>::new(), "{what}");
+                        app.tab.focused_item = Some(items[nth]);
+                        app.md_toggle_focused_task();
+                        let old = src[at..].chars().next().unwrap();
+                        let i = states.iter().position(|&s| s == old).unwrap();
+                        let mut expected = src.clone();
+                        expected
+                            .replace_range(at..at + 1, &states[(i + 1) % states.len()].to_string());
+                        let after = std::fs::read_to_string(&f).unwrap();
+                        assert!(after == expected, "{what}, box {nth}: wrong write");
+                        toggled += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(docs, 3 * 7 * 7 * 2);
+    assert!(toggled >= 500, "only {toggled} toggles");
+}
+
+/// Everything but `[c]` + space or end of line at the start of a bullet item resolves as ordinary
+/// Markdown: the longer link forms, text further on, ordered items, characters not configured.
+#[test]
+fn md_task_other_bracket_forms_stay_links() {
+    let (_dir, root) = task_tmp("konoma_task_still_links");
+    let body = "- [/][] collapsed\n- [/][ref] full\n- [/](/inline) inline\n- text [/] mid\n- [?] unconfigured\n- [/] box then [/] link\n\nmid [/] paragraph\n\n1. [/] ordered\n";
+    let targets = [
+        "/url", "/r", "/inline", "/url", "/q", "/url", "/url", "/url",
+    ];
+    let defs = "\n[/]: /url\n[ref]: /r\n[?]: /q\n";
+    let quoted: String = body.lines().map(|l| format!("> {l}\n")).collect();
+    for src in [
+        format!("{body}{defs}"),
+        format!("<details open>\n<summary>s</summary>\n\n{body}\n</details>\n{defs}"),
+        format!("> [!NOTE]\n{quoted}{defs}"),
+    ] {
+        std::fs::write(root.join("doc.md"), &src).unwrap();
+        let app = open_reparse_doc(&root, task_states_config());
+        assert_eq!(link_targets(&app), targets, "{src:?}");
+        assert_eq!(task_items(&app).len(), 1, "{src:?}");
+    }
+}
+
+/// GFM's own states stay checkboxes whatever the document defines.
+#[test]
+fn md_task_gfm_states_win_over_link_definitions() {
+    let (_dir, root) = task_tmp("konoma_task_gfm_refdef");
+    for (state, next) in [(" ", "x"), ("x", "/"), ("X", "/")] {
+        let src = format!("- [{state}] task\n\n[x]: /url\n[X]: /url\n");
+        let (after, boxes) = toggle_nth_task(&root, &src, 0);
+        assert_eq!(boxes, 1, "{src:?}");
+        assert_eq!(
+            after,
+            src.replacen(&format!("[{state}]"), &format!("[{next}]"), 1),
+            "{src:?}"
+        );
+    }
+}
+
+/// A custom state that is also a delimiter keeps its box whatever follows it, so toggling goes all
+/// the way round and ends on the original file.
+#[test]
+fn md_task_toggle_cycles_through_delimiter_states() {
+    let (_dir, root) = task_tmp("konoma_task_delimiter_state");
+    let f = root.join("doc.md");
+    let mut checked = 0usize;
+    for c in ["*", "_", "~", "^"] {
+        let mut cfg = Config::default();
+        cfg.ui.md_task_states = [" ", "x", c].map(String::from).to_vec();
+        for template in [
+            "- [{c}] a{c}\n",
+            "- [{c}] a\n",
+            "- [{c}] a{c}{c}\n",
+            "- [{c}] a{c}\n\n- plain\n",
+            "- [{c}] $m$ a{c}\n",
+        ] {
+            for def in ["", "\n[{c}]: /url\n"] {
+                let src = format!("{template}{def}").replace("{c}", c);
+                std::fs::write(&f, &src).unwrap();
+                for next in [" ", "x", c] {
+                    let mut app = open_reparse_doc(&root, cfg.clone());
+                    let items = task_items(&app);
+                    assert_eq!(items.len(), 1, "{src:?} before {next:?}");
+                    app.tab.focused_item = Some(items[0]);
+                    app.md_toggle_focused_task();
+                    assert_eq!(
+                        std::fs::read_to_string(&f).unwrap(),
+                        src.replacen(&format!("- [{c}]"), &format!("- [{next}]"), 1),
+                        "{src:?}"
+                    );
+                }
+                assert_eq!(std::fs::read_to_string(&f).unwrap(), src);
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 4 * 5 * 2);
+}
+
+#[test]
+fn md_task_toggle_cycles_through_a_tab_state() {
+    let (_dir, root) = task_tmp("konoma_task_tab_state");
+    let f = root.join("doc.md");
+    let mut cfg = Config::default();
+    cfg.ui.md_task_states = [" ", "\t", "x"].map(String::from).to_vec();
+    std::fs::write(&f, "- [ ] task\n").unwrap();
+    for expected in [
+        "- [\t] task\n",
+        "- [x] task\n",
+        "- [ ] task\n",
+        "- [\t] task\n",
+    ] {
+        let mut app = open_reparse_doc(&root, cfg.clone());
+        app.tab.focused_item = Some(task_items(&app)[0]);
+        app.md_toggle_focused_task();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), expected);
+    }
+}
+
+/// The kind of document that made boxes and positions drift apart: after each box on screen is
+/// toggled, the file differs in that box's state character and nowhere else.
+#[test]
+fn md_task_toggle_changes_only_the_focused_box_among_links_and_containers() {
+    let (_dir, root) = task_tmp("konoma_task_type");
+    let bodies = [
+        "- [{ }] [](/url)\n- [{ }] second\n- [{x}] [](/a)[](/b)\n- [{/}] [](/c) [d](/d) tail",
+        "[](/top)\n\n- [{ }] a [](/u) b\n- [{ }] [![](i.png)](/img)\n- [{ }] [**bold**](/b)\n- [{ }] []()",
+        "see [](/p)\n\n# [](/h)\n\n- [{ }] [](/u)\n  more [](/v)\n  - [{/}] [](/w)",
+        "> - [{ }] [](/q)\n> - [{/}] [x](/x)\n>\n> > - [{x}] [](/r)\n\n- [{ }] end",
+        "<details open>\n<summary>s [](/s)</summary>\n- [{ }] [](/u)\n- [{ }] in\n</details>\n\n- [{x}] [](/after)",
+        "> [!NOTE]\n> [](/n)\n> - [{ }] [](/u)\n> - [{/}] alert\n\n- [{ }] after",
+        "| [](/t) | b |\n|---|---|\n| [a](/1) [](/2) | [](/3) |\n\n- [{ }] [](/u)\n- [{ }] below",
+        "[/]: /url\n\n- [{/}] custom [](/u)\n- [{ }] [](/v)\n- [{x}] last\n\n<details open>\n<summary>s</summary>\n- [{/}] custom\n- [{ }] [](/w)\n</details>",
+        "> [!TIP]\n> - [{/}] custom\n> - [{ }] [][/]\n\n- [{ }] [][ref]\n- [{x}] tail\n\n[/]: /url\n[ref]: /r",
+    ];
+    let mut failures = Vec::new();
+    let mut toggled = 0usize;
+    for body in bodies {
+        for head in ["", "---\ntitle: t\n---\n\n"] {
+            let lf = format!("{head}{body}\n");
+            for template in [lf.clone(), lf.replace('\n', "\r\n")] {
+                let (src, boxes) = parse_task_template(&template);
+                for (nth, &at) in boxes.iter().enumerate() {
+                    let (after, shown) = toggle_nth_task(&root, &src, nth);
+                    if shown != boxes.len() {
+                        failures.push(format!("{src:?}: {shown} boxes of {}", boxes.len()));
+                        break;
+                    }
+                    let next = match src[at..].chars().next().unwrap() {
+                        ' ' => "x",
+                        'x' => "/",
+                        _ => " ",
+                    };
+                    let mut expected = src.clone();
+                    expected.replace_range(at..at + 1, next);
+                    toggled += 1;
+                    if after != expected {
+                        failures.push(format!("{src:?} box {nth} -> {after:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures
+            .iter()
+            .take(20)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(toggled >= 112, "only {toggled} checkboxes were toggled");
+}
+
+/// A custom task item the parser's range does not start at the bullet of (indentation, a blank
+/// line before it, a tab after `>`): it is a box wherever `[ ]` is one, and cycling it changes
+/// its one state character and comes back round.
+#[test]
+fn md_custom_task_after_indentation_is_a_box_and_cycles() {
+    let (_dir, root) = task_tmp("konoma_task_indented");
+    let f = root.join("doc.md");
+    let mut cfg = Config::default();
+    cfg.ui.md_task_states = [" ", "/", "x"].map(String::from).to_vec();
+    // `{i}` indentation, `{b}` bullet, `{s}` state, `{g}` the line break between items.
+    let templates = [
+        "{i}{b} [{s}] 日本語{g}{i}{b} [{s}] two",
+        "{i}{b} [{s}] 親{g}{i}  {b} [{s}] 子{g}{i}    {b} [{s}] 孫{g}{i}      {b} [{s}] 深い",
+        "{i}{b}   [{s}] wide{g}{i}    {b}   [{s}] 子{g}{i}        {b}   [{s}] 孫",
+        "{b} root{g}{i}{b} [{s}] 子{g}{i}{b} [{s}] 弟",
+        "text\n\n{i}{b} [{s}] after text",
+        "> {i}{b} [{s}] quoted{g}> {i}{b} [{s}] 引用",
+        ">{i}{b} [{s}] no space",
+        "> {b} root{g}> {i}{b} [{s}] nested quote",
+        "> [!NOTE]\n> {i}{b} [{s}] alert{g}> {i}{b} [{s}] 注意",
+        "<details open>\n<summary>s</summary>\n{i}{b} [{s}] packed{g}{i}{b} [{s}] 詰め\n</details>",
+        "<details open>\n<summary>s</summary>\n\n{i}{b} [{s}] spaced{g}{i}{b} [{s}] 空き\n\n</details>",
+        "{i}{b} [{s}]{g}{i}{b} [{s}]",
+    ];
+    let mut failures = Vec::new();
+    let (mut documents, mut boxes_seen, mut toggled) = (0usize, 0usize, 0usize);
+    for template in templates {
+        for indent in ["", " ", "  ", "   ", "\t"] {
+            for bullet in ["-", "*", "+"] {
+                for loose in [false, true] {
+                    // A blank line would end the HTML block of the packed `<details>`: that is
+                    // the spaced template's shape, so this one only comes tight.
+                    if loose && template.contains("packed") {
+                        continue;
+                    }
+                    let gap = match (loose, template.starts_with('>')) {
+                        (false, _) => "\n",
+                        (true, false) => "\n\n",
+                        (true, true) => "\n>\n",
+                    };
+                    for crlf in [false, true] {
+                        let build = |state: &str| {
+                            let s = template
+                                .replace("{g}", gap)
+                                .replace("{i}", indent)
+                                .replace("{b}", bullet)
+                                .replace("{s}", state)
+                                + "\n";
+                            if crlf {
+                                s.replace('\n', "\r\n")
+                            } else {
+                                s
+                            }
+                        };
+                        let open = |src: &str| {
+                            std::fs::write(&f, src).unwrap();
+                            open_reparse_doc(&root, cfg.clone())
+                        };
+                        let standard = task_items(&open(&build(" "))).len();
+                        let src = build("/");
+                        let shown = task_items(&open(&src)).len();
+                        documents += 1;
+                        if shown != standard {
+                            failures.push(format!("{src:?}: {shown} boxes, `[ ]` {standard}"));
+                            continue;
+                        }
+                        boxes_seen += shown;
+                        let states: Vec<usize> =
+                            src.match_indices("[/]").map(|(i, _)| i + 1).collect();
+                        if shown != 0 && shown != states.len() {
+                            failures.push(format!("{src:?}: {shown} of {}", states.len()));
+                            continue;
+                        }
+                        for (nth, &at) in states.iter().enumerate().take(shown) {
+                            std::fs::write(&f, &src).unwrap();
+                            for next in ["x", " ", "/"] {
+                                let mut app = open_reparse_doc(&root, cfg.clone());
+                                app.tab.focused_item = task_items(&app).get(nth).copied();
+                                app.md_toggle_focused_task();
+                                let mut expected = src.clone();
+                                expected.replace_range(at..at + 1, next);
+                                let after = std::fs::read_to_string(&f).unwrap();
+                                toggled += 1;
+                                if after != expected {
+                                    failures.push(format!("{src:?} box {nth} -> {after:?}"));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("documents {documents} boxes {boxes_seen} toggles {toggled}");
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures
+            .iter()
+            .take(30)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert_eq!(documents, (12 * 2 - 1) * 5 * 3 * 2);
+    assert!(boxes_seen >= 1100, "only {boxes_seen} boxes");
+    assert!(toggled >= 3300, "only {toggled} toggles");
+}
+
+/// Front matter whose closing fence is past the preview's cap is drawn as body text, boxes
+/// included; the YAML in the file is still never written.
+#[test]
+fn md_task_toggle_never_writes_into_front_matter_closed_past_the_cap() {
+    let (_dir, root) = task_tmp("konoma_task_fm_cap");
+    let f = root.join("doc.md");
+    let by_lines = |close: &str| {
+        format!(
+            "---\nitems:\n  - [ ]\n  - [/]\nnotes: |\n{}{close}\n\nbody\n",
+            "  padding\n".repeat(4996)
+        )
+    };
+    let by_bytes = |close: &str| {
+        format!(
+            "---\nitems:\n  - [ ]\n  - [/]\nnotes: |\n  {}\n{close}\n\nbody\n",
+            "a".repeat(konoma_widgets::text::MAX_BYTES)
+        )
+    };
+    let mut checked = 0usize;
+    for close in ["---", "..."] {
+        for lf in [by_lines(close), by_bytes(close)] {
+            for src in [lf.clone(), lf.replace('\n', "\r\n")] {
+                for nth in 0..2 {
+                    std::fs::write(&f, &src).unwrap();
+                    let mut app = open_reparse_doc(&root, task_states_config());
+                    let items = task_items(&app);
+                    assert_eq!(
+                        items.len(),
+                        2,
+                        "premise: the YAML is drawn as body ({close})"
+                    );
+                    app.tab.focused_item = Some(items[nth]);
+                    app.flash = None;
+                    app.md_toggle_focused_task();
+                    assert!(
+                        std::fs::read_to_string(&f).unwrap() == src,
+                        "front matter was written ({close}, box {nth})"
+                    );
+                    assert_eq!(
+                        app.flash.as_deref(),
+                        Some(crate::i18n::tr(app.lang, crate::i18n::Msg::TaskFileChanged))
+                    );
+                    checked += 1;
+                }
+                // With front matter off, the whole file still reads those lines as a metadata
+                // block, which holds no tasks.
+                let mut cfg = task_states_config();
+                cfg.ui.md_frontmatter = false;
+                std::fs::write(&f, &src).unwrap();
+                let mut app = open_reparse_doc(&root, cfg);
+                app.tab.focused_item = Some(task_items(&app)[0]);
+                app.md_toggle_focused_task();
+                assert!(
+                    std::fs::read_to_string(&f).unwrap() == src,
+                    "front matter off ({close})"
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 2 * 2 * 2 * 3);
+}
+
+/// Bodies whose box stands on a line a pre-pass invented (the tail of a `<br>`, the footnote
+/// section): (name, body, that line as the renderer gets it). The truncation notice is not one of
+/// them: it is part of the text the pre-passes are given, and the file on disk does not have it.
+const TASK_INVENTED_LINES: &[(&str, &str, &str)] = &[
+    ("br", "Body<br>  - [ ] generated\n", "  - [ ] generated"),
+    (
+        "br slash",
+        "Body<br/>  - [ ] generated\n",
+        "  - [ ] generated",
+    ),
+    (
+        "br spaced",
+        "Body<br />- [ ] generated\n",
+        "- [ ] generated",
+    ),
+    (
+        "second br",
+        "a<br>b<br>  - [ ] generated\n",
+        "  - [ ] generated",
+    ),
+    (
+        "br in a quote",
+        "> a<br>- [ ] generated\n",
+        "> - [ ] generated",
+    ),
+    (
+        "br in an alert",
+        "> [!NOTE]\n> a<br>- [ ] generated\n",
+        "> - [ ] generated",
+    ),
+    (
+        "br in details",
+        "<details open>\n<summary>s</summary>\n\na<br>- [ ] generated\n\n</details>\n",
+        "- [ ] generated",
+    ),
+    (
+        "br in a list item",
+        "- a<br>  - [ ] generated\n",
+        "  - [ ] generated",
+    ),
+    (
+        "footnote section",
+        "a[^1]\n\n[^1]: - [ ] generated\n",
+        "1. - [ ] generated",
+    ),
+    (
+        "footnote continuation",
+        "a[^1]\n\n[^1]: n\n    - [ ] generated\n",
+        "   - [ ] generated",
+    ),
+    (
+        "br in a footnote",
+        "a[^1]\n\n[^1]: n<br>   - [ ] generated\n",
+        "   - [ ] generated",
+    ),
+];
+
+/// A box on an invented line has no place in the file, so it must never stand for a box the capped
+/// preview shows where nothing may be written: front matter, or a metadata block inside the
+/// document. The unwritable line is spelled exactly like the invented one, so only the missing
+/// origin tells them apart. Every shape meets both places; two shapes also meet both caps, both
+/// closing lines, CRLF and `md_frontmatter` off.
+#[test]
+fn md_task_toggle_never_takes_an_invented_line_for_one_that_cannot_be_written() {
+    let (_dir, root) = task_tmp("konoma_task_invented");
+    let f = root.join("doc.md");
+    // Toggles the first box of `src` and returns whether the file kept every byte.
+    let refused = |src: &str, front_matter: bool| {
+        let mut cfg = task_states_config();
+        cfg.ui.md_frontmatter = front_matter;
+        std::fs::write(&f, src).unwrap();
+        let mut app = open_reparse_doc(&root, cfg);
+        let items = task_items(&app);
+        assert!(!items.is_empty(), "premise: a box is on screen");
+        app.tab.focused_item = Some(items[0]);
+        app.flash = None;
+        app.md_toggle_focused_task();
+        let kept = std::fs::read_to_string(&f).unwrap() == src;
+        if kept {
+            assert_eq!(
+                app.flash.as_deref(),
+                Some(crate::i18n::tr(app.lang, crate::i18n::Msg::TaskFileChanged))
+            );
+        }
+        kept
+    };
+    // Premise: each invented line does draw a box, and that box is not writable by itself.
+    for &(name, body, _) in TASK_INVENTED_LINES {
+        std::fs::write(&f, body).unwrap();
+        let app = open_reparse_doc(&root, task_states_config());
+        assert_eq!(task_items(&app).len(), 1, "premise: {name}");
+        assert!(refused(body, true), "{name} alone");
+    }
+
+    // The reported document.
+    let reported = format!(
+        "---\nitems:\n  - [ ]\nnotes: |\n{}---\n\nBody<br>  - [ ] generated\n",
+        "  padding\n".repeat(5000)
+    );
+    assert!(refused(&reported, true), "the reported document");
+
+    let mut checked = 0usize;
+    let mut failures = Vec::new();
+    for &(name, body, line) in TASK_INVENTED_LINES {
+        let every_axis = matches!(name, "br" | "footnote section");
+        for (place, head) in [("front matter", "---\n"), ("metadata", "text\n\n---\n")] {
+            for past_bytes in [false, true] {
+                for close in ["---", "..."] {
+                    for crlf in [false, true] {
+                        for front_matter in [true, false] {
+                            let base = !past_bytes && close == "---" && !crlf && front_matter;
+                            if !base && !every_axis {
+                                continue;
+                            }
+                            let filler = task_cap_filler("  ", past_bytes);
+                            let mut src = format!(
+                                "{head}items:\n{line}\nnotes: |\n{filler}{close}\n\n{body}"
+                            );
+                            if crlf {
+                                src = src.replace('\n', "\r\n");
+                            }
+                            if !refused(&src, front_matter) {
+                                failures.push(format!(
+                                    "{name} in {place} {close} bytes={past_bytes} crlf={crlf} fm={front_matter}"
+                                ));
+                            }
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} written:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    assert_eq!(TASK_INVENTED_LINES.len(), 11);
+    assert_eq!(checked, 9 * 2 + 2 * 2 * 2 * 2 * 2 * 2);
+}
+
+/// The other half: a real box on a line that also feeds an invented one (`<br>`, a footnote
+/// reference) changes by exactly its state character, below front matter and past the cap too.
+#[test]
+fn md_task_toggle_writes_the_real_box_beside_invented_lines() {
+    let (_dir, root) = task_tmp("konoma_task_invented_real");
+    let long_lines = "line\n".repeat(6000);
+    let long_bytes = "a".repeat(konoma_widgets::text::MAX_BYTES);
+    let mut checked = 0usize;
+    for body in [
+        "- [{ }] a<br>b\n",
+        "- [{ }] a<br>  - [ ] generated\n",
+        "- [{ }] a[^1]\n\n[^1]: - [ ] generated\n",
+        "- [{ }] a[^1]<br>b\n\n[^1]: n<br>m\n",
+        "> - [{ }] a<br>b\n",
+    ] {
+        for head in ["", "---\nk: v\n---\n", "---\nk: v\n...\n"] {
+            let long = body.contains("generated");
+            for tail in ["", long_lines.as_str(), long_bytes.as_str()] {
+                if !long && !tail.is_empty() {
+                    continue;
+                }
+                let lf = format!("{head}{body}\n{tail}\n");
+                for template in [lf.clone(), lf.replace('\n', "\r\n")] {
+                    let (src, boxes) = parse_task_template(&template);
+                    let (after, _) = toggle_nth_task(&root, &src, 0);
+                    let mut expected = src.clone();
+                    expected.replace_range(boxes[0]..boxes[0] + 1, "x");
+                    assert!(after == expected, "{body:?} {head:?} {}", tail.len());
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(checked, (2 * 3 + 3) * 3 * 2);
+}
+
+/// A box is traced to the file only where the line reads there, up to the state character, as the
+/// renderer got it.
+#[test]
+fn md_task_toggle_compares_the_bytes_on_disk() {
+    // A checkbox stands at that byte on disk, but different bytes before it refuse.
+    let drawn = super::md_tasks::DrawnText {
+        pre_src: "- [ ] a",
+        pre_origin: &[Some(0)],
+        body_line_offset: 0,
+    };
+    assert_eq!(
+        drawn.write_target(3, &["- [ ] a"], &[' ', 'x']),
+        Some((0, 3, ' '))
+    );
+    assert_eq!(drawn.write_target(3, &["* [ ] a"], &[' ', 'x']), None);
+}
+
+/// Filler of `lines` short lines, or of one line past the byte cap, behind `prefix`.
+fn task_cap_filler(prefix: &str, past_bytes: bool) -> String {
+    if past_bytes {
+        format!("{prefix}{}\n", "a".repeat(konoma_widgets::text::MAX_BYTES))
+    } else {
+        format!("{prefix}pad\n").repeat(5200)
+    }
+}
+
+/// A box shown by the capped preview is written only if the file's own bytes hold it. Each shape
+/// comes as a pair: with the closing line of a metadata block past the cap (the box is metadata:
+/// nothing is written) and without it (exactly the state character changes). Inside a quote the
+/// parser reads those `---`/`...` lines as no metadata block, so an alert's box is written both ways.
+#[test]
+fn md_task_toggle_follows_the_whole_file_when_the_cap_changes_the_parse() {
+    let (_dir, root) = task_tmp("konoma_task_whole_pair");
+    let f = root.join("doc.md");
+    // (name, head, filler line prefix, closing lines, tail kept in both halves)
+    let mut shapes: Vec<(&str, &str, &str, &str, &str)> = Vec::new();
+    for close in ["---\n", "...\n"] {
+        shapes.extend([
+            ("plain", "\n---\n- [{ }] box\n", "", close, ""),
+            ("top", "---\n- [{ }] box\n", "", close, ""),
+            (
+                "custom state with a definition",
+                "\n---\n- [{/}] box\n[/]: /url\n",
+                "",
+                close,
+                "",
+            ),
+            // No definition: the footnote section's own rule would close the block.
+            (
+                "footnote reference and br",
+                "a[^1] b<br>c\n\n---\n- [{ }] box a[^1]<br>b\n",
+                "",
+                close,
+                "",
+            ),
+            (
+                "details body",
+                "<details open>\n<summary>s</summary>\n\n---\n- [{ }] box\n",
+                "",
+                close,
+                "\n</details>\n",
+            ),
+        ]);
+    }
+    shapes.push((
+        "alert body",
+        "> [!NOTE]\n> x\n>\n> ---\n> - [{ }] box\n",
+        "> ",
+        "> ---\n",
+        "",
+    ));
+    shapes.push((
+        "alert body, dots",
+        "> [!NOTE]\n> x\n>\n> ---\n> - [{ }] box\n",
+        "> ",
+        "> ...\n",
+        "",
+    ));
+    // `+++` is not read as a metadata block, so its box is a task either way.
+    shapes.push(("pluses", "\n+++\n- [{ }] box\n", "", "+++\n", ""));
+    let mut checked = 0usize;
+    for (name, head, prefix, close, tail) in shapes {
+        let (head, boxes) = parse_task_template(head);
+        for past_bytes in [false, true] {
+            let filler = task_cap_filler(prefix, past_bytes);
+            for closed in [true, false] {
+                let closer = if closed { close } else { "" };
+                let lf = format!("{head}{filler}{closer}{tail}");
+                for crlf in [false, true] {
+                    let src = if crlf {
+                        lf.replace('\n', "\r\n")
+                    } else {
+                        lf.clone()
+                    };
+                    // The CR of every line above the box moves it.
+                    let at = boxes[0]
+                        + if crlf {
+                            head[..boxes[0]].matches('\n').count()
+                        } else {
+                            0
+                        };
+                    for front_matter in [true, false] {
+                        let case = format!(
+                            "{name} {close:?} bytes={past_bytes} closed={closed} crlf={crlf} fm={front_matter}"
+                        );
+                        let mut cfg = task_states_config();
+                        cfg.ui.md_frontmatter = front_matter;
+                        std::fs::write(&f, &src).unwrap();
+                        let mut app = open_reparse_doc(&root, cfg);
+                        let items = task_items(&app);
+                        assert_eq!(items.len(), 1, "premise: the box is on screen: {case}");
+                        app.tab.focused_item = Some(items[0]);
+                        app.flash = None;
+                        app.md_toggle_focused_task();
+                        let after = std::fs::read_to_string(&f).unwrap();
+                        if closed && name != "pluses" && !name.starts_with("alert body") {
+                            assert!(after == src, "written: {case}");
+                            assert_eq!(
+                                app.flash.as_deref(),
+                                Some(crate::i18n::tr(app.lang, crate::i18n::Msg::TaskFileChanged)),
+                                "{case}"
+                            );
+                        } else {
+                            let mut expected = src.clone();
+                            let next = match &src[at..at + 1] {
+                                " " => "x",
+                                _ => " ",
+                            };
+                            expected.replace_range(at..at + 1, next);
+                            assert!(after == expected, "not the one state character: {case}");
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 13 * 2 * 2 * 2 * 2);
+}
+
+/// Documents put together from constructs that open before the box and close after a long filler.
+/// The reference is the same document with a short filler, which the preview shows whole: a toggle
+/// of the long one writes exactly when that box is on screen in both, and writes the same bytes.
+#[test]
+fn md_task_toggle_of_a_capped_file_matches_the_same_document_shown_whole() {
+    let (_dir, root) = task_tmp("konoma_task_whole_shapes");
+    let heads = [
+        "",
+        "\n---\n",
+        "---\n",
+        "text\n\n---\n",
+        "<details>\n<summary>s</summary>\n\n",
+        "<details open>\n<summary>s</summary>\n\n",
+        "```\n",
+        "<!--\n",
+        "$$\n",
+        "> [!NOTE]\n> a\n\n",
+        "a[^1]<br>b\n\n",
+    ];
+    let tails = [
+        "",
+        "---\n",
+        "...\n",
+        "\n</details>\n",
+        "```\n",
+        "-->\n",
+        "$$\n",
+        "\n[^1]: n\n",
+    ];
+    // The box's file with `filler` pad lines, toggled once: (boxes on screen, bytes changed).
+    let run = |head: &str, tail: &str, filler: usize| -> (usize, Option<(usize, String)>) {
+        let before = format!("{head}- [ ] box\n{}", "pad\n".repeat(filler));
+        let src = format!("{before}{tail}");
+        let (after, boxes) = toggle_nth_task(&root, &src, 0);
+        let changed = (after != src).then(|| {
+            let at = src.bytes().zip(after.bytes()).position(|(a, b)| a != b);
+            let at = at.expect("a toggle keeps the length");
+            assert_eq!(after.len(), src.len());
+            assert_eq!(after[at + 1..], src[at + 1..]);
+            (at, after[at..at + 1].to_string())
+        });
+        (boxes, changed)
+    };
+    let (mut documents, mut written, mut refused) = (0usize, 0usize, 0usize);
+    let mut failures = Vec::new();
+    for head in heads {
+        for tail in tails {
+            let (short_boxes, short) = run(head, tail, 3);
+            let (long_boxes, long) = run(head, tail, 5200);
+            documents += 1;
+            if long.is_some() {
+                written += 1;
+            } else if long_boxes > 0 {
+                refused += 1;
+            }
+            let expected = if long_boxes > 0 && short_boxes > 0 {
+                short
+            } else {
+                None
+            };
+            if long != expected {
+                failures.push(format!(
+                    "{head:?} .. {tail:?}: long {long:?} ({long_boxes}), whole {expected:?} ({short_boxes})"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert_eq!(documents, 11 * 8);
+    assert!(written >= 30, "only {written} writes");
+    assert!(refused >= 5, "only {refused} refusals");
+}
+
+/// Below front matter, boxes stay writable, in a file longer than either cap too.
+#[test]
+fn md_task_toggle_below_front_matter_of_a_capped_file_writes() {
+    let (_dir, root) = task_tmp("konoma_task_fm_body");
+    let long_lines = "line\n".repeat(6000);
+    let long_bytes = "a".repeat(konoma_widgets::text::MAX_BYTES);
+    let mut checked = 0usize;
+    for head in ["---\nk: v\n---\n", "---\n---\n", "---\nk: v\n...\n"] {
+        for tail in ["", long_lines.as_str(), long_bytes.as_str()] {
+            let lf = format!("{head}- [ ] first\n\n{tail}\n");
+            for src in [lf.clone(), lf.replace('\n', "\r\n")] {
+                let (after, boxes) = toggle_nth_task(&root, &src, 0);
+                assert_eq!(boxes, 1, "{head:?}");
+                assert!(after == src.replacen("[ ]", "[x]", 1), "{head:?}");
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 3 * 3 * 2);
+}
+
+/// Opens `template` (`[{c}]` marks a box expected to be written) and toggles each checkbox on
+/// screen in turn, from the same file. `expected` names, per box on screen, the mark its toggle
+/// changes; `None` means the file keeps every byte and the reader is told. Returns the toggles made.
+fn check_task_toggles(
+    root: &std::path::Path,
+    template: &str,
+    front_matter: bool,
+    expected: &[Option<usize>],
+) -> usize {
+    let f = root.join("doc.md");
+    let (src, marks) = parse_task_template(template);
+    for (nth, &want) in expected.iter().enumerate() {
+        let mut cfg = task_states_config();
+        cfg.ui.md_frontmatter = front_matter;
+        std::fs::write(&f, &src).unwrap();
+        let mut app = open_reparse_doc(root, cfg);
+        let items = task_items(&app);
+        let head: String = template.chars().take(200).collect();
+        assert_eq!(items.len(), expected.len(), "boxes on screen: {head:?}");
+        app.tab.focused_item = Some(items[nth]);
+        app.flash = None;
+        app.md_toggle_focused_task();
+        let after = std::fs::read_to_string(&f).unwrap();
+        let mut bytes = src.clone().into_bytes();
+        if let Some(mark) = want {
+            let at = marks[mark];
+            bytes[at] = match bytes[at] {
+                b' ' => b'x',
+                b'x' => b'/',
+                _ => b' ',
+            };
+        }
+        assert!(after.as_bytes() == bytes, "box {nth} of {head:?}");
+        let flash = want
+            .is_none()
+            .then(|| crate::i18n::tr(app.lang, crate::i18n::Msg::TaskFileChanged));
+        assert_eq!(app.flash.as_deref(), flash, "box {nth} of {head:?}");
+    }
+    expected.len()
+}
+
+/// A pre-pass or a body extraction can make text that is inert in the file (a comment, an HTML
+/// block, an indented continuation line) look like a checkbox. That one is never written, and the
+/// real box beside it still is.
+#[test]
+fn md_task_toggle_leaves_text_a_pre_pass_turned_into_a_box() {
+    let (_dir, root) = task_tmp("konoma_task_inert");
+    // The inert box comes first on screen, the real one second.
+    let shapes = [
+        // Inline HTML removed from a comment leaves its closing marker.
+        "<!--\n--<sup></sup>>\n- [ ] hidden\n-->\n\n- [{ }] real\n",
+        "<!--\n--<sup></sup>>\n-\t[/] hidden\n-->\n\n-\t[{/}] real\n",
+        "<!--\n-<sub></sub>->\n- [ ] hidden\n-->\n\n- [{ }] real\n",
+        // The same inside a raw HTML block, and inside the body of a `<details>`.
+        "<pre>\n</pre<sup></sup>>\n- [ ] hidden\n</pre>\n\n- [{ }] real\n",
+        "<details open>\n<!--\n--<sup></sup>>\n- [ ] hidden\n-->\n</details>\n\n- [{ }] real\n",
+        "<details open>\n<pre>\n</pre<sup></sup>>\n- [ ] hidden\n</pre>\n</details>\n\n- [{ }] real\n",
+        // The alert body loses the indentation of a line that has no `>`.
+        "> [!NOTE]\n    -\t[/] lazy text\n\n-\t[{/}] real\n",
+        "> [!NOTE]\n    -\t[ ] lazy\n\n- [{ }] real\n",
+        "> [!NOTE]\n> text\n    - [ ] lazy\n\n- [{ }] real\n",
+        // Removed inline HTML brings an indented line to the front.
+        "<sup></sup>- [ ] a\n\n- [{ }] real\n",
+    ];
+    let mut checked = 0usize;
+    for lf in shapes {
+        for template in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            checked += check_task_toggles(&root, &template, true, &[None, Some(0)]);
+        }
+    }
+    let last = "> [!NOTE]\n> -\t[{ }] real\n\n> [!TIP]\n    - [ ] lazy\n";
+    checked += check_task_toggles(&root, last, true, &[Some(0), None]);
+    assert_eq!(checked, 10 * 2 * 2 + 2);
+    // What stands on the opening line is not in the body the preview draws: a comment opened
+    // there does not reach the box drawn under it.
+    let mut opening = 0usize;
+    for lf in [
+        "<details open><summary>s</summary><!--\n- [{ }] a\n-->\n</details>\n\n- [{ }] real\n",
+        "<details open><summary>s<!--\n- [{ }] a\n-->\n</details>\n\n- [{ }] real\n",
+    ] {
+        for template in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            opening += check_task_toggles(&root, &template, true, &[Some(0), Some(1)]);
+        }
+    }
+    assert_eq!(opening, 2 * 2 * 2);
+}
+
+/// The body of a `<details>` written without blank lines is raw HTML in the file and Markdown on
+/// screen: its boxes are written, after a comment too.
+#[test]
+fn md_task_toggle_writes_boxes_of_a_details_without_blank_lines() {
+    let (_dir, root) = task_tmp("konoma_task_details");
+    let shapes = [
+        "<details open>\n- [{ }] a\n</details>\n",
+        "<details open>\n<summary>s</summary>- [{ }] a\n</details>\n",
+        "<details open><summary>s</summary>\n- [{ }] a\n</details>\n",
+        "<details open><summary>s</summary>- [ ] not a box\n- [{ }] b\n</details>\n",
+        // A `>` in a quoted attribute value does not end the tag.
+        "<details title=\"><!--\" open>\n- [{ }] a\n</details>\n",
+        "<DETAILS OPEN>\n<SUMMARY>s</SUMMARY>\n- [{ }] a\n</DETAILS>\n",
+        "- <details open>\n  <summary>s</summary>\n  - [{/}] a\n  </details>\n",
+        "- x\n\n  <details open>\n  - [{x}] a\n  </details>\n",
+        "  <details open>\n  - [{ }] a\n  </details>\n",
+        "<details open>\n  [ ]: x\n- [{ }] a\n</details>\n",
+        // The HTML block ends at the blank line, so the comment never opens around the box.
+        "<details open><summary>s</summary><!--\n</details>\n\n- [{ }] h\n-->\n",
+    ];
+    let mut checked = 0usize;
+    for lf in shapes {
+        for template in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            checked += check_task_toggles(&root, &template, true, &[Some(0)]);
+        }
+    }
+    for lf in [
+        "<details open><summary>a<!-- c --></summary>\n- [{ }] a\n</details>\n",
+        "<details open>\n<summary><!-- c --></summary>\n- [{ }] a\n</details>\n",
+        "<details open>\n<!-- c -->\n- [{ }] a\n</details>\n",
+        "<details open>\ntext <!-- c -->\n- [{ }] a\n</details>\n",
+    ] {
+        for template in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            checked += check_task_toggles(&root, &template, true, &[Some(0)]);
+        }
+    }
+    // The comment the summary leaves open is text of the summary: both boxes on screen are written.
+    let open_in_summary =
+        "<details open><summary>s<!--</summary>\n- [{ }] a\n-->\n</details>\n\n- [{ }] b\n";
+    for template in [
+        open_in_summary.to_string(),
+        open_in_summary.replace('\n', "\r\n"),
+    ] {
+        checked += check_task_toggles(&root, &template, true, &[Some(0), Some(1)]);
+    }
+    assert_eq!(checked, (11 + 4) * 2 + 2 * 2);
+}
+
+/// Shapes the preview does not draw as boxes today, asked of the check itself.
+#[test]
+fn md_task_source_check_reads_details_openings_only() {
+    let has_box = |src: &str| {
+        let bracket = src.rfind("[ ]").unwrap();
+        let line = src[..bracket].matches('\n').count();
+        let off = bracket - src[..bracket].rfind('\n').map_or(0, |i| i + 1) + 1;
+        super::md_tasks::task_box_reading(src, true, true, (line, off, ' ')).is_some()
+    };
+    // `levels` bodies, each holding the next one in a quote.
+    let nested = |levels: usize| {
+        let quote = |n: usize| "> ".repeat(n);
+        let mut src: String = (0..levels)
+            .map(|n| format!("{}<details>\n", quote(n)))
+            .collect();
+        src += &format!("{}- [ ] a\n", quote(levels - 1));
+        for n in (0..levels).rev() {
+            src += &format!("{}</details>\n", quote(n));
+        }
+        src
+    };
+    for src in [
+        "<details>\n- [ ] a\n</details>\n".to_string(),
+        "<details>\n<summary>s</summary>\n- [ ] a\n</details>".to_string(),
+        "> <details>\n> <summary>s</summary>\n> - [ ] a\n> </details>\n".to_string(),
+        "> - <details>\r\n>   - [ ] a\r\n>   </details>\r\n".to_string(),
+        nested(2),
+        nested(64),
+    ] {
+        assert!(has_box(&src), "{src:?}");
+    }
+    for src in [
+        // No body as the renderer draws one: unclosed, nested, followed by more of the block.
+        "<details>\n- [ ] a\n".to_string(),
+        "<details>\n<details>\n- [ ] a\n</details>\n</details>\n".to_string(),
+        "<details>\n</details>\n- [ ] a\n".to_string(),
+        "<details>\n- [ ] a\n</details>\ntext\n".to_string(),
+        "<details>\n    </details>\n- [ ] a\n</details>\n".to_string(),
+        // The opening line is not part of the body.
+        "<details>- [ ] a\n</details>\n".to_string(),
+        "<div>\n- [ ] a\n</div>\n".to_string(),
+        "<detailsx>\n- [ ] a\n</details>\n".to_string(),
+        "<!--\n<details>\n- [ ] a\n</details>\n-->\n".to_string(),
+        "<details>\n<!--\n- [ ] a\n-->\n</details>\n".to_string(),
+        "<details>\n    - [ ] a\n</details>\n".to_string(),
+        "<details>\ntext - [ ] a\n</details>\n".to_string(),
+        "<details>\n- `[ ]` a\n</details>\n".to_string(),
+        nested(65),
+    ] {
+        assert!(!has_box(&src), "{src:?}");
+    }
+}
+
+/// Five or more columns after the bullet make the item's content indented code, not a box.
+#[test]
+fn md_task_source_check_refuses_indented_code_in_an_item() {
+    let has_box = |src: &str| {
+        let bracket = src.rfind("[ ]").unwrap();
+        let line = src[..bracket].matches('\n').count();
+        let off = bracket - src[..bracket].rfind('\n').map_or(0, |i| i + 1) + 1;
+        super::md_tasks::task_box_reading(src, true, true, (line, off, ' ')).is_some()
+    };
+    for lf in [
+        "-     [ ] x\n",
+        "-\t\t[ ] x\n",
+        "-  \t\t[ ] x\n",
+        "  -\t\t[ ] x\n",
+        "  - \t[ ] x\n",
+        "*      [ ] x\n",
+        "> -     [ ] x\n",
+        "> -\t\t[ ] x\n",
+        "- a\n  -     [ ] x\n",
+        "- a\n\n  -\t\t[ ] x\n",
+        "<details>\n-     [ ] x\n</details>\n",
+        "<details>\n-\t\t[ ] x\n</details>\n",
+    ] {
+        for src in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            assert!(!has_box(&src), "{src:?}");
+        }
+    }
+    // Four columns are still a box.
+    for src in ["-    [ ] x\n", "-\t[ ] x\n", "- \t[ ] x\n", "  -\t[ ] x\n"] {
+        assert!(has_box(src), "{src:?}");
+    }
+}
+
+/// In a `<details>` without blank lines the body is read as the preview shows it, as Markdown:
+/// text an HTML reading of the file would take for a comment, raw text or an unfinished tag does not
+/// stop the box after it, and the toggle changes that box's state character only.
+#[test]
+fn md_task_toggle_writes_details_boxes_after_html_looking_text() {
+    let (_dir, root) = task_tmp("konoma_task_html_text");
+    let has_box = |src: &str| {
+        let bracket = src.rfind("[ ]").unwrap();
+        let line = src[..bracket].matches('\n').count();
+        let off = bracket - src[..bracket].rfind('\n').map_or(0, |i| i + 1) + 1;
+        super::md_tasks::task_box_reading(src, true, true, (line, off, ' ')).is_some()
+    };
+    let mut texts: Vec<String> = [
+        "<!-- c -->",
+        "<!---->",
+        "<![CDATA[ c ]]>",
+        "<!DOCTYPE html>",
+        "<?php c ?>",
+        // Left open.
+        "<!--",
+        "<!-- a --> <!--",
+        "`a` <!--",
+        "<![cdata[",
+        "<!x",
+        "<! a",
+        "<?php",
+        "<script>",
+        "<style type=a>",
+        "<PRE>",
+        "<textarea\t>",
+        "<pre> </prex> </script>",
+        // `</` without a letter, and tags that do not end before the box.
+        "</ >",
+        "</>",
+        "<a",
+        "<a title=\"",
+        "<a title=\">\"",
+        "</b title=\">",
+        "<a x=\"y\"\"> <!-- \">",
+        // Text and whole tags.
+        "a < b",
+        "<b>bold</b>",
+        "<a title=\"> <!-- <pre>\">",
+        "<https://example.com/?q=1>",
+        "`Vec<String>`",
+    ]
+    .map(str::to_string)
+    .to_vec();
+    for name in [
+        "script",
+        "style",
+        "pre",
+        "textarea",
+        "title",
+        "xmp",
+        "iframe",
+        "noembed",
+        "noframes",
+        "noscript",
+        "plaintext",
+        "template",
+    ] {
+        texts.push(format!("<{name}>"));
+    }
+    let mut toggled = 0usize;
+    for text in &texts {
+        // On screen: after the text in the body, and after a summary holding it.
+        for lf in [
+            format!("<details open>\ntext {text}\n- [{{ }}] a\n</details>\n"),
+            format!("<details open><summary>{text}</summary>\n- [{{ }}] a\n</details>\n"),
+        ] {
+            for template in [lf.clone(), lf.replace('\n', "\r\n")] {
+                toggled += check_task_toggles(&root, &template, true, &[Some(0)]);
+            }
+        }
+        // In an alert and in a list item.
+        for lf in [
+            format!(
+                "> [!NOTE]\n> t\n>\n> <details open>\n> text {text}\n> - [{{ }}] a\n> </details>\n"
+            ),
+            format!("- <details open>\n  text {text}\n  - [{{ }}] a\n  </details>\n"),
+        ] {
+            for template in [lf.clone(), lf.replace('\n', "\r\n")] {
+                toggled += check_task_toggles(&root, &template, true, &[Some(0)]);
+            }
+        }
+    }
+    assert_eq!(texts.len(), 29 + 12, "shapes");
+    assert_eq!(toggled, 41 * 4 * 2);
+
+    let on_screen = [
+        // Code before the box.
+        "<details open>\n`<!--` and `<pre>`\n- [{ }] a\n</details>\n",
+        "<details open>\n```\n<!--\n<script>\n<!DOCTYPE\n<?php\n```\n- [{ }] a\n</details>\n",
+        "<details open>\ntext\n~~~\n<![CDATA[\n~~~\n- [{ }] a\n</details>\n",
+        "<details open>\n`Vec<T`\n- [{ }] a\n</details>\n",
+        "<details open><summary>s</summary>    <!--\n- [{ }] a\n-->\n</details>\n",
+        // Quote markers and line breaks inside what looks like a tag.
+        "<details open>\n> <div\n> title=\"\n- [{ }] a\n</details>\n",
+        "<details open>\n> > <b\n> > title=\"\n- [{ }] a\n</details>\n",
+        "<details open>\n- > <b\n  >title=\"\n- [{ }] a\n</details>\n",
+        "<details open><summary><pre></summary>\n- [{ }] a\n</details>\n",
+    ];
+    let mut checked = 0usize;
+    for lf in on_screen {
+        for template in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            checked += check_task_toggles(&root, &template, true, &[Some(0)]);
+        }
+    }
+    assert_eq!(checked, 9 * 2);
+    for lf in [
+        "<details>\n> <details>\n> `<!--`\n> - [ ] a\n> </details>\n</details>\n",
+        // Outside a `<details>` the parser's reading stands.
+        "text <!--\n- [ ] a\n-->\n",
+        "text <a title=\"\n- [ ] a\n\">\n",
+    ] {
+        for src in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            assert!(has_box(&src), "{src:?}");
+        }
+    }
+}
+
+/// Where an HTML reading of the file would put the box in an attribute value or in content a browser
+/// does not show, the toggle still changes that box's state character and nothing else.
+#[test]
+fn md_task_toggle_in_details_changes_only_the_state_char_html_would_hide() {
+    let (_dir, root) = task_tmp("konoma_task_html_hidden");
+    let mut checked = 0usize;
+    for lf in [
+        "<div title=\"\n\n<details open>\n<summary>s</summary>\n- [{ }] attr\n</details>\n\n\"></div>\n",
+        "<details open>\n<summary>s</summary>\ntext <div hidden>\n- [{ }] hidden\n</div>\n</details>\n",
+        "<details open>\n<summary>s</summary>\ntext <textarea title=\"</textarea>\">\n- [{ }] hidden\n</textarea>\n</details>\n",
+        "<details open>\n<summary>s</summary>\ntext <a title=\"\n- [{ }] hidden\n\">\n</details>\n",
+    ] {
+        for template in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            checked += check_task_toggles(&root, &template, true, &[Some(0)]);
+        }
+    }
+    assert_eq!(checked, 4 * 2);
+}
+
+/// Inside a `<details>`, what only looks like a box in a code block or a code span is not one: the
+/// toggle goes to the real box.
+#[test]
+fn md_task_toggle_never_writes_into_code_of_a_details() {
+    let (_dir, root) = task_tmp("konoma_task_details_code");
+    let mut checked = 0usize;
+    for lf in [
+        "<details open>\n```\n- [ ] code\n```\n- [{ }] real\n</details>\n",
+        "<details open>\n~~~\n- [ ] code\n~~~\n- [{ }] real\n</details>\n",
+        "<details open>\ntext\n\n    - [ ] code\n\n- [{ }] real\n</details>\n",
+        "<details open>\n    - [ ] code\n- [{ }] real\n</details>\n",
+        "<details open>\n`- [ ] span`\n- [{ }] real\n</details>\n",
+    ] {
+        for template in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            checked += check_task_toggles(&root, &template, true, &[Some(0)]);
+        }
+    }
+    assert_eq!(checked, 5 * 2);
+}
+
+/// Many summaries, openings, tags or bullets in a row cost time in proportion to their length.
+#[test]
+fn md_task_source_check_stays_linear() {
+    let n = 16_000;
+    let details = |body: String| format!("<details>\n{body}\n</details>\n");
+    let shapes = [
+        format!(
+            "<details>{}\n- [ ] a\n</details>\n",
+            "<summary>s</summary>".repeat(n)
+        ),
+        details(format!("{}- [ ] a", "text\n".repeat(n))),
+        details(format!("{}\n- [ ] a", "<b>".repeat(n))),
+        details(format!("{}\n- [ ] a", "`<` ".repeat(n))),
+        format!("{}[ ] a\n", "- ".repeat(n)),
+        // Deep nesting in a body: finding the body must not recurse into it.
+        details(format!("{}- [ ] a", "> ".repeat(n))),
+        details(format!("{}[ ] a", "- ".repeat(n))),
+    ];
+    for src in shapes {
+        let bracket = src.rfind("[ ]").unwrap();
+        let line = src[..bracket].matches('\n').count();
+        let off = bracket - src[..bracket].rfind('\n').map_or(0, |i| i + 1) + 1;
+        let started = std::time::Instant::now();
+        let found = super::md_tasks::task_box_reading(&src, true, true, (line, off, ' ')).is_some();
+        let took = started.elapsed();
+        eprintln!("{:?}: {took:?}", &src[..30]);
+        assert!(found, "{:?}", &src[..30]);
+        // Far above a linear check on a loaded machine, below the square of the summaries.
+        assert!(took.as_secs() < 5, "{:?}: {took:?}", &src[..30]);
+    }
+}
+
+/// The front matter the preview strips is longer than what the parser reads as a metadata block (a
+/// blank line follows the opening `---`). Closed past the display cap, its list is drawn as body.
+#[test]
+fn md_task_toggle_refuses_front_matter_the_parser_reads_as_body() {
+    let (_dir, root) = task_tmp("konoma_task_fm_parser");
+    let template = format!("---\n\n- [{{ }}] key\n\n{}---\n", "pad\n".repeat(5200));
+    check_task_toggles(&root, &template, true, &[None]);
+    check_task_toggles(&root, &template, false, &[Some(0)]);
+}
+
+/// The preview parses the body without its front matter, so nothing the front matter holds changes
+/// how a box below it is read: the box is written, and a box inside the front matter never is.
+#[test]
+fn md_task_toggle_reads_the_body_apart_from_its_front_matter() {
+    let (_dir, root) = task_tmp("konoma_task_fm_apart");
+    let mut checked = 0usize;
+    let inners = [
+        "description: |\n  <div>Example</div>",
+        "note: |\n  <!--",
+        "<!--",
+        "```",
+        "~~~",
+        "<pre>",
+        "<details>",
+        "a | b\n--- | ---",
+        "title\n===",
+        "title",
+        "k: a\rb\n<!--",
+    ];
+    for inner in inners {
+        // With a blank line after the opening `---` the parser reads no metadata block there.
+        for open in ["---\n", "---\n\n"] {
+            let lf = format!("{open}{inner}\n---\n- [{{ }}] task\n");
+            for template in [lf.clone(), lf.replace('\n', "\r\n")] {
+                checked += check_task_toggles(&root, &template, true, &[Some(0)]);
+            }
+            // A box among those lines is not drawn and keeps its bytes.
+            let lf = format!("{open}- [{{ }}] key\n{inner}\n---\n- [{{ }}] task\n");
+            for template in [lf.clone(), lf.replace('\n', "\r\n")] {
+                checked += check_task_toggles(&root, &template, true, &[Some(1)]);
+                let (src, marks) = parse_task_template(&template);
+                let line = src[..marks[0]].matches('\n').count();
+                let off = marks[0] - src[..marks[0]].rfind('\n').unwrap() - 1;
+                assert_eq!(
+                    super::md_tasks::task_box_reading(&src, true, true, (line, off, ' ')),
+                    None,
+                    "{src:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(checked, inners.len() * 2 * 2 * 2);
+}
+
+/// With front matter off, the same lines are body: both boxes are written, and a comment left open
+/// there still hides what follows it.
+#[test]
+fn md_task_toggle_with_front_matter_off_reads_the_whole_file() {
+    let (_dir, root) = task_tmp("konoma_task_fm_off");
+    let lf = "---\n\n- [{ }] key\n\n---\n- [{ }] task\n";
+    for template in [lf.to_string(), lf.replace('\n', "\r\n")] {
+        check_task_toggles(&root, &template, false, &[Some(0), Some(1)]);
+    }
+    let src = "---\n\n<!--\n---\n- [ ] task\n";
+    for src in [src.to_string(), src.replace('\n', "\r\n")] {
+        let off = 3;
+        assert_eq!(
+            super::md_tasks::task_box_reading(&src, false, true, (4, off, ' ')),
+            None
+        );
+        assert_eq!(
+            super::md_tasks::task_box_reading(&src, true, true, (4, off, ' ')),
+            Some(0)
+        );
+    }
+}
+
+/// Nesting far past the display cap costs the check no stack.
+#[test]
+fn md_task_toggle_survives_deep_nesting_past_the_cap() {
+    let (_dir, root) = task_tmp("konoma_task_deep");
+    let template = format!(
+        "- [{{ }}] first\n\n{}\n{}x\n",
+        "pad\n".repeat(5200),
+        "> ".repeat(30000)
+    );
+    check_task_toggles(&root, &template, true, &[Some(0)]);
+}
+
+/// The pre-passes can end a `<details>` on screen that the file does not end, so that what is
+/// inside a comment of the file is drawn as a box of its own: the two readings differ and nothing
+/// is written.
+#[test]
+fn md_task_toggle_refuses_a_box_the_screen_and_the_file_read_differently() {
+    let (_dir, root) = task_tmp("konoma_task_two_readings");
+    let mut checked = 0usize;
+    let lf = "<details open>\n<summary>s</summary>\ntext\n    </details>\n<br>\ntext <!--\n--<sup></sup>>\n- [ ] hidden\n-->\n";
+    for template in [lf.to_string(), lf.replace('\n', "\r\n")] {
+        checked += check_task_toggles(&root, &template, true, &[None]);
+    }
+    assert_eq!(checked, 2);
+}
+
+/// A box both readings take alike is written, with the file's `<details>` readings and without.
+#[test]
+fn md_task_toggle_writes_boxes_the_screen_and_the_file_read_alike() {
+    let (_dir, root) = task_tmp("konoma_task_one_reading");
+    let mut checked = 0usize;
+    for lf in [
+        "- [{ }] a\n",
+        "> - [{ }] a\n",
+        "> [!NOTE]\n> - [{ }] a\n",
+        "<details open>\n- [{ }] a\n</details>\n",
+        "<details open>\n\n- [{ }] a\n\n</details>\n",
+        "<details open>\n<summary>o</summary>\n\n<details open>\n<summary>i</summary>\n\n- [{ }] a\n\n</details>\n\n</details>\n",
+        "- [{ }] **a** [l](u) ~~s~~ ^x^\n",
+    ] {
+        for template in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            checked += check_task_toggles(&root, &template, true, &[Some(0)]);
+        }
+    }
+    assert_eq!(checked, 7 * 2);
+}
+
+/// The display cap hides the table delimiter row or setext underline that follows the box's line.
+/// A custom state there is a table header cell or a heading in the whole file, so nothing is
+/// written. A standard `[ ]` / `[x]` first in an item is still the item's marker in the whole file,
+/// so its state character, and no other byte, is written.
+#[test]
+fn md_task_toggle_under_the_display_cap_writes_only_standard_markers() {
+    let (_dir, root) = task_tmp("konoma_task_cap_block");
+    let head = format!("{}\n", "pad\n".repeat(4998));
+    let run = |tails: &[&str], expected: &[Option<usize>]| {
+        let mut checked = 0usize;
+        for tail in tails {
+            let lf = format!("{head}{tail}");
+            for template in [lf.clone(), lf.replace('\n', "\r\n")] {
+                checked += check_task_toggles(&root, &template, true, expected);
+            }
+        }
+        checked
+    };
+    let refused = run(
+        &[
+            "- [{/}] first | second\n  --- | ---\n  one | two\n",
+            "- [{/}] title\n  ===\n",
+            "- [{/}] title\n  ---\n",
+        ],
+        &[None],
+    );
+    assert_eq!(refused, 3 * 2);
+    let written = run(
+        &[
+            "- [{ }] first | second\n  --- | ---\n  one | two\n",
+            "- [{x}] first | second\n  --- | ---\n  one | two\n",
+            "- [{ }] title\n  ---\n",
+            "- [{x}] title\n  ===\n",
+        ],
+        &[Some(0)],
+    );
+    assert_eq!(written, 4 * 2);
+}
+
+/// A lone CR ends a line, so the columns after a bullet are counted from it.
+#[test]
+fn md_task_toggle_counts_columns_from_a_lone_cr() {
+    let (_dir, root) = task_tmp("konoma_task_lone_cr");
+    let mut checked = 0usize;
+    for template in ["parent\r-\t [{ }] test\n", "parent\r-\t [{ }] test\r\n"] {
+        checked += check_task_toggles(&root, template, true, &[Some(0)]);
+    }
+    assert_eq!(checked, 2);
+    // Five columns from the CR are still indented code.
+    let src = "parent\r-\t\t[ ] test\n";
+    let off = src.find("[ ]").unwrap() + 1;
+    assert_eq!(
+        super::md_tasks::task_box_reading(src, true, true, (0, off, ' ')),
+        None
+    );
+}
+
+/// What stands past the `</details>` of a body is read as the file has it, whatever the preview
+/// draws there: each input draws a box inside a comment of the file, and no byte changes.
+#[test]
+fn md_task_toggle_reads_nothing_again_past_the_closing_details() {
+    let (_dir, root) = task_tmp("konoma_task_past_close");
+    let comment =
+        "<br>\ntext <!--\n--<sup></sup>>\n<br><details open>\n- [ ] hidden\n</details>\n\n-->\n";
+    let mut checked = 0usize;
+    for lf in [
+        // An indented closing line.
+        format!("<details open>\ntext\n    </details>\n{comment}"),
+        // A closing tag on the line of the text, then one on its own line.
+        format!("<details open>\ntext </details>\n</details>\n{comment}"),
+        // Two closed `<details>` before the comment.
+        format!("<details open>\ntext\n</details>\n<details open>\ntext\n</details>\n{comment}"),
+    ] {
+        for template in [lf.clone(), lf.replace('\n', "\r\n")] {
+            checked += check_task_toggles(&root, &template, true, &[None]);
+        }
+    }
+    assert_eq!(checked, 3 * 2);
+    // The same in a quote, where the preview draws no box: the file's reading refuses it too.
+    let src: String = format!("<details open>\ntext\n    </details>\n{comment}")
+        .lines()
+        .map(|l| format!("> {l}\n"))
+        .collect();
+    let bracket = src.rfind("[ ]").unwrap();
+    let line = src[..bracket].matches('\n').count();
+    let off = bracket - src[..bracket].rfind('\n').unwrap();
+    assert_eq!(
+        super::md_tasks::task_box_reading(&src, true, true, (line, off, ' ')),
+        None
+    );
+}
+
+#[test]
+fn md_task_toggle_writes_a_body_of_a_details_followed_by_more() {
+    let (_dir, root) = task_tmp("konoma_task_body_then_more");
+    let mut checked = 0usize;
+    for lf in [
+        "<details open>\n- [{ }] a\n</details>\n\ntext\n",
+        "<details open><summary>s</summary>\n- [{ }] a\n</details>\n\n</details> text\n",
+        "> [!NOTE]\n> t\n>\n> <details open>\n> - [{ }] a\n> </details>\n>\n> text\n",
+        "<details open>\ntext\n</details>\n\n<details open>\n- [{ }] a\n</details>\n\ntext\n",
+    ] {
+        for template in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            checked += check_task_toggles(&root, &template, true, &[Some(0)]);
+        }
+    }
+    assert_eq!(checked, 4 * 2);
+}
+
+/// A lone CR ends the line of a marker with no text after it, so a custom state there is a box.
+#[test]
+fn md_custom_task_before_a_lone_cr_is_a_box() {
+    let (_dir, root) = task_tmp("konoma_task_custom_lone_cr");
+    let f = root.join("doc.md");
+    let src = "- [/]\r- [ ] following\n";
+    for (nth, after) in [
+        (0, "- [x]\r- [ ] following\n"),
+        (1, "- [/]\r- [/] following\n"),
+    ] {
+        let mut cfg = task_states_config();
+        cfg.ui.md_task_states = [" ", "/", "x"].map(String::from).to_vec();
+        std::fs::write(&f, src).unwrap();
+        let mut app = open_reparse_doc(&root, cfg);
+        let items = task_items(&app);
+        assert_eq!(items.len(), 2, "boxes on screen");
+        app.tab.focused_item = Some(items[nth]);
+        app.md_toggle_focused_task();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), after, "box {nth}");
+    }
+}
+
+/// The preview parses a glued alert body without its quote markers, so tab columns are counted
+/// without them there too: such a box is written, its state character only.
+#[test]
+fn md_task_toggle_counts_alert_tabs_without_the_quote_markers() {
+    let (_dir, root) = task_tmp("konoma_task_alert_tab");
+    let mut shapes = vec![
+        "> [!NOTE]\n> t\n>\n> - \t[{ }] task\n".to_string(),
+        "# 見出し\n\n> [!NOTE] 題\n> 本文\n>\n> - \t[{ }] 日本語のタスク\n\n- [{ }] after\n"
+            .to_string(),
+        // A nested alert.
+        "> [!NOTE]\n> t\n>\n> > [!TIP]\n> > u\n> >\n> > - \t[{ }] task\n".to_string(),
+        // An alert in a list item.
+        "- item\n\n  > [!NOTE]\n  > t\n  >\n  > - \t[{ }] task\n".to_string(),
+        // `<details>` in an alert.
+        "> [!NOTE]\n> t\n> <details open>\n> - \t[{ }] task\n> </details>\n".to_string(),
+        "> [!NOTE]\n> t\n>\n> <details open>\n> - \t[{ }] task\n> </details>\n".to_string(),
+        "> [!NOTE]\n> t\n>\n> <details open>\n>\n> - \t[{ }] task\n>\n> </details>\n".to_string(),
+        // An alert in `<details>`.
+        "<details open>\n<summary>s</summary>\n> [!NOTE]\n> t\n>\n> - \t[{ }] task\n</details>\n"
+            .to_string(),
+        "<details open>\n> [!NOTE]\n> t\n>\n> - \t[{ }] 注意\n</details>\n".to_string(),
+        "<details open>\n<summary>s</summary>\n\n> [!NOTE]\n> t\n>\n> - \t[{ }] task\n\n</details>\n"
+            .to_string(),
+    ];
+    for kind in ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION"] {
+        shapes.push(format!("> [!{kind}]\n> t\n>\n> - \t[{{ }}] task\n"));
+    }
+    let mut checked = 0;
+    for lf in &shapes {
+        for template in [lf.clone(), lf.replace('\n', "\r\n")] {
+            let boxes = template.matches("[{").count();
+            let expected: Vec<Option<usize>> = (0..boxes).map(Some).collect();
+            checked += check_task_toggles(&root, &template, true, &expected);
+        }
+    }
+    // 15 shapes, one of them with a second box, in both line endings.
+    assert_eq!(checked, (15 + 1) * 2);
+}
+
+/// What the alert reading does not cover stays unwritten.
+#[test]
+fn md_task_toggle_alert_reading_keeps_other_boxes_unwritten() {
+    let (_dir, root) = task_tmp("konoma_task_alert_refuse");
+    // Drawn, but indented code in the body as the preview parses it, or a lazy line.
+    for lf in [
+        "> [!NOTE]\n> t\n>\n> - \t\t[{ }] x\n",
+        "> [!NOTE]\n> t\n    - \t[{ }] lazy\n",
+    ] {
+        for template in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            check_task_toggles(&root, &template, true, &[None]);
+        }
+    }
+    let reading = |src: &str, alerts: bool| {
+        let bracket = src.rfind("[ ]").unwrap();
+        let line = src[..bracket].matches('\n').count();
+        let off = bracket - src[..bracket].rfind('\n').map_or(0, |i| i + 1) + 1;
+        super::md_tasks::task_box_reading(src, true, alerts, (line, off, ' '))
+    };
+    let alert = "> [!NOTE]\n> t\n>\n> - \t[ ] x\n";
+    assert_eq!(reading(alert, true), Some(1));
+    // With alerts off the preview draws a quote and parses nothing again.
+    assert_eq!(reading(alert, false), None);
+    // Too deep to build a tree of: refused rather than recursed into.
+    let deep = format!("{alert}\n{}y\n", "- ".repeat(16_000));
+    assert_eq!(reading(&deep, true), None);
+    for lf in [
+        "> - \t[ ] x\n",
+        "> t\n>\n> - \t[ ] x\n",
+        "> [!NOTE]\n> t\n>\n> ```\n> - \t[ ] x\n> ```\n",
+        "> [!NOTE]\n> t\n>\n>     - \t[ ] x\n",
+        "> [!NOTE]\n> t\n>\n> <!--\n> - \t[ ] x\n> -->\n",
+        "> [!NOTE]\n> t\n>\n> text\n\n> - \t[ ] x\n",
+        "<details open>\n> [!NOTE]\n> t\n>\n</details>\n> - \t[ ] x\n",
+        "<details open>\n<summary>s</summary>\n> [!NOTE]\n> t\n</details>\n\n> - \t[ ] x\n",
+    ] {
+        for src in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            assert_eq!(reading(&src, true), None, "{src:?}");
+        }
+    }
 }
