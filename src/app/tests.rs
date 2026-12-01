@@ -24852,7 +24852,7 @@ fn md_task_source_check_reads_details_openings_only() {
         let bracket = src.rfind("[ ]").unwrap();
         let line = src[..bracket].matches('\n').count();
         let off = bracket - src[..bracket].rfind('\n').map_or(0, |i| i + 1) + 1;
-        super::md_tasks::task_box_reading(src, true, (line, off, ' ')).is_some()
+        super::md_tasks::task_box_reading(src, true, true, (line, off, ' ')).is_some()
     };
     // `levels` bodies, each holding the next one in a quote.
     let nested = |levels: usize| {
@@ -24905,7 +24905,7 @@ fn md_task_source_check_refuses_indented_code_in_an_item() {
         let bracket = src.rfind("[ ]").unwrap();
         let line = src[..bracket].matches('\n').count();
         let off = bracket - src[..bracket].rfind('\n').map_or(0, |i| i + 1) + 1;
-        super::md_tasks::task_box_reading(src, true, (line, off, ' ')).is_some()
+        super::md_tasks::task_box_reading(src, true, true, (line, off, ' ')).is_some()
     };
     for lf in [
         "-     [ ] x\n",
@@ -24941,7 +24941,7 @@ fn md_task_toggle_writes_details_boxes_after_html_looking_text() {
         let bracket = src.rfind("[ ]").unwrap();
         let line = src[..bracket].matches('\n').count();
         let off = bracket - src[..bracket].rfind('\n').map_or(0, |i| i + 1) + 1;
-        super::md_tasks::task_box_reading(src, true, (line, off, ' ')).is_some()
+        super::md_tasks::task_box_reading(src, true, true, (line, off, ' ')).is_some()
     };
     let mut texts: Vec<String> = [
         "<!-- c -->",
@@ -25115,7 +25115,7 @@ fn md_task_source_check_stays_linear() {
         let line = src[..bracket].matches('\n').count();
         let off = bracket - src[..bracket].rfind('\n').map_or(0, |i| i + 1) + 1;
         let started = std::time::Instant::now();
-        let found = super::md_tasks::task_box_reading(&src, true, (line, off, ' ')).is_some();
+        let found = super::md_tasks::task_box_reading(&src, true, true, (line, off, ' ')).is_some();
         let took = started.elapsed();
         eprintln!("{:?}: {took:?}", &src[..30]);
         assert!(found, "{:?}", &src[..30]);
@@ -25168,7 +25168,7 @@ fn md_task_toggle_reads_the_body_apart_from_its_front_matter() {
                 let line = src[..marks[0]].matches('\n').count();
                 let off = marks[0] - src[..marks[0]].rfind('\n').unwrap() - 1;
                 assert_eq!(
-                    super::md_tasks::task_box_reading(&src, true, (line, off, ' ')),
+                    super::md_tasks::task_box_reading(&src, true, true, (line, off, ' ')),
                     None,
                     "{src:?}"
                 );
@@ -25191,11 +25191,11 @@ fn md_task_toggle_with_front_matter_off_reads_the_whole_file() {
     for src in [src.to_string(), src.replace('\n', "\r\n")] {
         let off = 3;
         assert_eq!(
-            super::md_tasks::task_box_reading(&src, false, (4, off, ' ')),
+            super::md_tasks::task_box_reading(&src, false, true, (4, off, ' ')),
             None
         );
         assert_eq!(
-            super::md_tasks::task_box_reading(&src, true, (4, off, ' ')),
+            super::md_tasks::task_box_reading(&src, true, true, (4, off, ' ')),
             Some(0)
         );
     }
@@ -25300,7 +25300,7 @@ fn md_task_toggle_counts_columns_from_a_lone_cr() {
     let src = "parent\r-\t\t[ ] test\n";
     let off = src.find("[ ]").unwrap() + 1;
     assert_eq!(
-        super::md_tasks::task_box_reading(src, true, (0, off, ' ')),
+        super::md_tasks::task_box_reading(src, true, true, (0, off, ' ')),
         None
     );
 }
@@ -25335,7 +25335,7 @@ fn md_task_toggle_reads_nothing_again_past_the_closing_details() {
     let line = src[..bracket].matches('\n').count();
     let off = bracket - src[..bracket].rfind('\n').unwrap();
     assert_eq!(
-        super::md_tasks::task_box_reading(&src, true, (line, off, ' ')),
+        super::md_tasks::task_box_reading(&src, true, true, (line, off, ' ')),
         None
     );
 }
@@ -25376,5 +25376,86 @@ fn md_custom_task_before_a_lone_cr_is_a_box() {
         app.tab.focused_item = Some(items[nth]);
         app.md_toggle_focused_task();
         assert_eq!(std::fs::read_to_string(&f).unwrap(), after, "box {nth}");
+    }
+}
+
+/// The preview parses a glued alert body without its quote markers, so tab columns are counted
+/// without them there too: such a box is written, its state character only.
+#[test]
+fn md_task_toggle_counts_alert_tabs_without_the_quote_markers() {
+    let (_dir, root) = task_tmp("konoma_task_alert_tab");
+    let mut shapes = vec![
+        "> [!NOTE]\n> t\n>\n> - \t[{ }] task\n".to_string(),
+        "# 見出し\n\n> [!NOTE] 題\n> 本文\n>\n> - \t[{ }] 日本語のタスク\n\n- [{ }] after\n"
+            .to_string(),
+        // A nested alert.
+        "> [!NOTE]\n> t\n>\n> > [!TIP]\n> > u\n> >\n> > - \t[{ }] task\n".to_string(),
+        // An alert in a list item.
+        "- item\n\n  > [!NOTE]\n  > t\n  >\n  > - \t[{ }] task\n".to_string(),
+        // `<details>` in an alert.
+        "> [!NOTE]\n> t\n> <details open>\n> - \t[{ }] task\n> </details>\n".to_string(),
+        "> [!NOTE]\n> t\n>\n> <details open>\n> - \t[{ }] task\n> </details>\n".to_string(),
+        "> [!NOTE]\n> t\n>\n> <details open>\n>\n> - \t[{ }] task\n>\n> </details>\n".to_string(),
+        // An alert in `<details>`.
+        "<details open>\n<summary>s</summary>\n> [!NOTE]\n> t\n>\n> - \t[{ }] task\n</details>\n"
+            .to_string(),
+        "<details open>\n> [!NOTE]\n> t\n>\n> - \t[{ }] 注意\n</details>\n".to_string(),
+        "<details open>\n<summary>s</summary>\n\n> [!NOTE]\n> t\n>\n> - \t[{ }] task\n\n</details>\n"
+            .to_string(),
+    ];
+    for kind in ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION"] {
+        shapes.push(format!("> [!{kind}]\n> t\n>\n> - \t[{{ }}] task\n"));
+    }
+    let mut checked = 0;
+    for lf in &shapes {
+        for template in [lf.clone(), lf.replace('\n', "\r\n")] {
+            let boxes = template.matches("[{").count();
+            let expected: Vec<Option<usize>> = (0..boxes).map(Some).collect();
+            checked += check_task_toggles(&root, &template, true, &expected);
+        }
+    }
+    // 15 shapes, one of them with a second box, in both line endings.
+    assert_eq!(checked, (15 + 1) * 2);
+}
+
+/// What the alert reading does not cover stays unwritten.
+#[test]
+fn md_task_toggle_alert_reading_keeps_other_boxes_unwritten() {
+    let (_dir, root) = task_tmp("konoma_task_alert_refuse");
+    // Drawn, but indented code in the body as the preview parses it, or a lazy line.
+    for lf in [
+        "> [!NOTE]\n> t\n>\n> - \t\t[{ }] x\n",
+        "> [!NOTE]\n> t\n    - \t[{ }] lazy\n",
+    ] {
+        for template in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            check_task_toggles(&root, &template, true, &[None]);
+        }
+    }
+    let reading = |src: &str, alerts: bool| {
+        let bracket = src.rfind("[ ]").unwrap();
+        let line = src[..bracket].matches('\n').count();
+        let off = bracket - src[..bracket].rfind('\n').map_or(0, |i| i + 1) + 1;
+        super::md_tasks::task_box_reading(src, true, alerts, (line, off, ' '))
+    };
+    let alert = "> [!NOTE]\n> t\n>\n> - \t[ ] x\n";
+    assert_eq!(reading(alert, true), Some(1));
+    // With alerts off the preview draws a quote and parses nothing again.
+    assert_eq!(reading(alert, false), None);
+    // Too deep to build a tree of: refused rather than recursed into.
+    let deep = format!("{alert}\n{}y\n", "- ".repeat(16_000));
+    assert_eq!(reading(&deep, true), None);
+    for lf in [
+        "> - \t[ ] x\n",
+        "> t\n>\n> - \t[ ] x\n",
+        "> [!NOTE]\n> t\n>\n> ```\n> - \t[ ] x\n> ```\n",
+        "> [!NOTE]\n> t\n>\n>     - \t[ ] x\n",
+        "> [!NOTE]\n> t\n>\n> <!--\n> - \t[ ] x\n> -->\n",
+        "> [!NOTE]\n> t\n>\n> text\n\n> - \t[ ] x\n",
+        "<details open>\n> [!NOTE]\n> t\n>\n</details>\n> - \t[ ] x\n",
+        "<details open>\n<summary>s</summary>\n> [!NOTE]\n> t\n</details>\n\n> - \t[ ] x\n",
+    ] {
+        for src in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            assert_eq!(reading(&src, true), None, "{src:?}");
+        }
     }
 }

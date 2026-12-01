@@ -5,6 +5,7 @@
 
 use super::md_render::front_matter_lines;
 use super::*;
+use crate::preview::markdown::render::reparsed_alert_body;
 use crate::preview::markdown::{is_task_space, is_task_state, normalize_task_state};
 use konoma_markdown_core::model::{BlockKind, Doc};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
@@ -39,7 +40,7 @@ impl App {
     ///      there as pulldown-cmark reads them (`task_box_reading`). Nothing the renderer does to the text before parsing
     ///      it is applied here, and neither is the display cap;
     ///   5. require the text on screen (`pre_src`) to take its box by the same reading: directly,
-    ///      or through as many `<details>` bodies as the file does.
+    ///      or through as many re-read bodies (`<details>`, alert) as the file does.
     ///
     /// Anything that cannot be matched refuses (principle #3) — refusing costs the reader one
     /// keypress, writing to the wrong line costs them their file.
@@ -103,8 +104,11 @@ impl App {
             // The text on screen (it holds no front matter) and the file must both have a box
             // there, and read it the same way.
             let on_screen = crate::preview::markdown::byte_to_line_offset(drawn.pre_src, byte_off)
-                .and_then(|(line, off)| task_box_reading(drawn.pre_src, false, (line, off, at.2)));
-            on_screen.is_some() && on_screen == task_box_reading(&full_src, opts.front_matter, at)
+                .and_then(|(line, off)| {
+                    task_box_reading(drawn.pre_src, false, opts.alerts, (line, off, at.2))
+                });
+            on_screen.is_some()
+                && on_screen == task_box_reading(&full_src, opts.front_matter, opts.alerts, at)
         });
         let Some((line_no, state_off, cur)) = matched else {
             self.flash = Some(crate::i18n::tr(self.lang, crate::i18n::Msg::TaskFileChanged).into());
@@ -214,18 +218,22 @@ fn is_checkbox_state(line: &str, off: usize, states: &[char]) -> bool {
         && is_task_state(state, states)
 }
 
-/// How many `<details>` blocks written without blank lines, one inside another, are followed.
-const MAX_DETAILS_DEPTH: usize = 64;
+/// How many bodies read again (`<details>` without blank lines, alert), one inside another, are
+/// followed.
+const MAX_BODY_DEPTH: usize = 64;
 
 /// How `src` reads the task box whose state character is at byte `off` of line `line_no`: `None`
-/// when it has none there, else how many `<details>` bodies were read again to find it (0: a box
+/// when it has none there, else how many bodies were read again to find it (0: a box
 /// of the text itself). A box is not in the front matter, and only the lines after the front matter
 /// are parsed. Its `[` is the first thing a bullet item
 /// holds, as pulldown-cmark reads those bytes with the preview's parser options, and the only blocks
-/// around it are quotes, lists, items and paragraphs. The one exception is the body
-/// of a `<details>` written without blank lines, which is raw HTML in the file and which the
-/// preview reads as Markdown: that body, as far as the renderer's block model says it reaches
-/// (`details_body`), is read again by the same rule, and nothing outside it. The guarantee is that a write changes only the state character of the box selected on screen;
+/// around it are quotes, lists, items and paragraphs. Two bodies the preview parses on their own
+/// are read again by the same rule, and nothing outside them. One is the body of a `<details>`
+/// written without blank lines, which is raw HTML in the file and which the preview reads as
+/// Markdown, as far as the renderer's block model says it reaches (`details_body`). The other is an
+/// alert body the preview parses without its quote markers (`reparsed_alert_body`, only with
+/// `alerts` on), where a box is refused for its tab columns alone while the markers are there: the
+/// preview counts those columns without them. The guarantee is that a write changes only the state character of the box selected on screen;
 /// whether an HTML reading of the file would take that byte for an attribute value or hidden
 /// content is not judged.
 /// The texts read here come from the event stream alone (no tree, no recursion), so nesting depth
@@ -233,6 +241,7 @@ const MAX_DETAILS_DEPTH: usize = 64;
 pub(super) fn task_box_reading(
     src: &str,
     front_matter: bool,
+    alerts: bool,
     (line_no, off, _): (usize, usize, char),
 ) -> Option<usize> {
     // The screen parses the text without its front matter, so the same text is read here: what
@@ -248,15 +257,19 @@ pub(super) fn task_box_reading(
     let line_start: usize = src.split('\n').take(line_no).map(|l| l.len() + 1).sum();
     let mut at = (line_start + off).checked_sub(1)?;
     let mut text = std::borrow::Cow::Borrowed(src);
-    // The file itself, then one more reading per `<details>` level.
-    for depth in 0..=MAX_DETAILS_DEPTH {
-        let block = match read_at(&text, at) {
+    // The file itself, then one more reading per body.
+    for depth in 0..=MAX_BODY_DEPTH {
+        let (body, inside) = match read_at(&text, at) {
             ReadAt::TaskBox => return Some(depth),
             ReadAt::Other => return None,
-            ReadAt::Html(block) => block,
+            ReadAt::TabbedAway if alerts => reparsed_alert_body(&text, at)?,
+            ReadAt::TabbedAway => return None,
+            ReadAt::Html(block) => {
+                let (body, inside) = block.details_body(at)?;
+                (block.text.get(body)?.to_string(), inside)
+            }
         };
-        let (body, inside) = block.details_body(at)?;
-        text = std::borrow::Cow::Owned(block.text.get(body)?.to_string());
+        text = std::borrow::Cow::Owned(body);
         at = inside;
     }
     None
@@ -266,6 +279,9 @@ pub(super) fn task_box_reading(
 enum ReadAt {
     /// The first content of a bullet item.
     TaskBox,
+    /// The first content of a bullet item but for the columns its tabs span, which make it
+    /// indented code (`tabs_to_indented_code`).
+    TabbedAway,
     /// Inside a block of raw HTML.
     Html(HtmlText),
     Other,
@@ -273,6 +289,7 @@ enum ReadAt {
 
 fn read_at(text: &str, at: usize) -> ReadAt {
     let mut item = false;
+    let mut tabbed = false;
     let mut html: Option<HtmlText> = None;
     let options = konoma_markdown_core::model::parse_options();
     for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
@@ -290,7 +307,15 @@ fn read_at(text: &str, at: usize) -> ReadAt {
         }
         let covers = range.contains(&at);
         match event {
-            Event::Start(Tag::Item) => item |= bracket_opens_item(text, range.start, at),
+            Event::Start(Tag::Item) => {
+                if let Some(marker_end) = bracket_opens_item(text, range.start, at) {
+                    if tabs_to_indented_code(text, marker_end, at) {
+                        tabbed = true;
+                    } else {
+                        item = true;
+                    }
+                }
+            }
             Event::Start(Tag::HtmlBlock) if covers => html = Some(HtmlText::default()),
             // What may be around a box: these blocks (and items) and inline spans. Any other
             // block that holds the byte (a table, a heading, code, metadata, ...) refuses.
@@ -315,26 +340,21 @@ fn read_at(text: &str, at: usize) -> ReadAt {
     match html {
         Some(block) => ReadAt::Html(block),
         None if item => ReadAt::TaskBox,
+        None if tabbed => ReadAt::TabbedAway,
         None => ReadAt::Other,
     }
 }
 
-/// Whether the item whose range starts at `start` has a bullet followed, after spaces and tabs
-/// only, by the `[` at byte `at`. The range can begin before the bullet (indentation, a blank
-/// line, the `>` of a quote).
-fn bracket_opens_item(text: &str, start: usize, at: usize) -> bool {
-    let Some(from) = text.get(start..) else {
-        return false;
-    };
+/// Where the bullet ends, when the item whose range starts at `start` has one followed, after
+/// spaces and tabs only, by the `[` at byte `at`. The range can begin before the bullet
+/// (indentation, a blank line, the `>` of a quote).
+fn bracket_opens_item(text: &str, start: usize, at: usize) -> Option<usize> {
+    let from = text.get(start..)?;
     let marker = from.trim_start_matches([' ', '\t', '\r', '\n', '>']);
-    let Some(after) = marker.strip_prefix(['-', '*', '+']) else {
-        return false;
-    };
+    let after = marker.strip_prefix(['-', '*', '+'])?;
     let content = after.trim_start_matches([' ', '\t']);
-    content.len() < after.len()
-        && content.starts_with('[')
-        && text.len() - content.len() == at
-        && !tabs_to_indented_code(text, text.len() - after.len(), at)
+    (content.len() < after.len() && content.starts_with('[') && text.len() - content.len() == at)
+        .then(|| text.len() - after.len())
 }
 
 /// Whether the whitespace from `from` to `to`, after a bullet, holds a tab and spans five columns

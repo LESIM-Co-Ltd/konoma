@@ -6446,6 +6446,46 @@ fn glued_alert_body(children: &[Block], header_end: usize) -> Option<Range<usize
     )
 }
 
+/// How many block containers, one inside another, [`reparsed_alert_body`] reads: `Doc::parse`
+/// recurses once per level.
+const MAX_ALERT_NESTING: usize = 64;
+
+/// The alert body the renderer parses again that holds the byte at `at` of `src`: that body's own
+/// text, cut and dequoted as `render_alert_from_model` does it, and where the byte stands in it.
+/// `None` when no alert body is parsed again there, when the byte is a quote marker the cut removes,
+/// and when `src` nests too deeply to build its tree. Whether alerts are drawn at all is the
+/// caller's to know.
+pub fn reparsed_alert_body(src: &str, at: usize) -> Option<(String, usize)> {
+    let mut depth = 0usize;
+    for event in pulldown_cmark::Parser::new_ext(src, super::model::parse_options()) {
+        match event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth > MAX_ALERT_NESTING {
+            return None;
+        }
+    }
+    let doc = Doc::parse(src);
+    let mut blocks = &doc.blocks;
+    loop {
+        let block = blocks.iter().find(|b| b.src.contains(&at))?;
+        // Outermost first: once a body is parsed again, nothing below it is drawn from `doc`.
+        if matches!(block.kind, BlockKind::Quote { alert: Some(_), .. }) {
+            let header_end = line_after(src, block.src.start);
+            if let Some(range) = glued_alert_body(&block.children, header_end) {
+                if range.contains(&at) {
+                    let body = ReparsedBody::dequoted(src, range);
+                    let inside = body.body_offset(at)?;
+                    return Some((body.text, inside));
+                }
+            }
+        }
+        blocks = &block.children;
+    }
+}
+
 /// Strips one level of blockquote marker (`markdown.rs`'s own `strip_blockquote`/`is_blockquote_line`
 /// pair, reused rather than re-derived) from every physical line of `raw`. Needed because `raw`
 /// (`glued_alert_body`'s own `range`, a raw slice of the whole document's `src`) is *not* marker-free:
@@ -6701,6 +6741,19 @@ impl ReparsedBody {
     /// The offset into the enclosing text of the byte at `offset` in `text`.
     fn source_offset(&self, offset: usize) -> usize {
         self.base + remap_glued_alert_offset(offset, &self.line_map)
+    }
+
+    /// The reverse of [`Self::source_offset`]: `None` when the byte at `source` of the enclosing
+    /// text is not in `text` (before the cut, past it, or part of a removed marker).
+    fn body_offset(&self, source: usize) -> Option<usize> {
+        let cut = source.checked_sub(self.base)?;
+        let idx = self
+            .line_map
+            .partition_point(|&(_, raw_start)| raw_start <= cut)
+            .checked_sub(1)?;
+        let (body_start, raw_start) = self.line_map[idx];
+        let offset = body_start + (cut - raw_start);
+        (offset < self.text.len() && self.source_offset(offset) == source).then_some(offset)
     }
 }
 
