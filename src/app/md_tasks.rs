@@ -35,8 +35,10 @@ impl App {
     ///      transfers verbatim and catches an external edit since the render, and to hold a checkbox
     ///      there (`is_checkbox_state`) — steps 1 to 3 are `DrawnText::write_target`;
     ///   4. require the file's own bytes, all of them, to have a task box there as pulldown-cmark
-    ///      reads them (`source_has_task_box`). Nothing the renderer does to the text before parsing
-    ///      it is applied here, and neither is the display cap.
+    ///      reads them (`task_box_reading`). Nothing the renderer does to the text before parsing
+    ///      it is applied here, and neither is the display cap;
+    ///   5. require the text on screen (`pre_src`) to take its box by the same reading: directly,
+    ///      or through as many `<details>` bodies as the file does.
     ///
     /// Anything that cannot be matched refuses (principle #3) — refusing costs the reader one
     /// keypress, writing to the wrong line costs them their file.
@@ -96,9 +98,13 @@ impl App {
             pre_origin: &cache.pre_origin,
             body_line_offset: cache.body_line_offset,
         };
-        let matched = drawn
-            .write_target(byte_off, &disk, &states)
-            .filter(|&at| source_has_task_box(&full_src, opts.front_matter, at));
+        let matched = drawn.write_target(byte_off, &disk, &states).filter(|&at| {
+            // The text on screen (it holds no front matter) and the file must both have a box
+            // there, and read it the same way.
+            let on_screen = crate::preview::markdown::byte_to_line_offset(drawn.pre_src, byte_off)
+                .and_then(|(line, off)| task_box_reading(drawn.pre_src, false, (line, off, at.2)));
+            on_screen.is_some() && on_screen == task_box_reading(&full_src, opts.front_matter, at)
+        });
         let Some((line_no, state_off, cur)) = matched else {
             self.flash = Some(crate::i18n::tr(self.lang, crate::i18n::Msg::TaskFileChanged).into());
             self.reload_preview();
@@ -210,45 +216,41 @@ fn is_checkbox_state(line: &str, off: usize, states: &[char]) -> bool {
 /// How many `<details>` blocks written without blank lines, one inside another, are followed.
 const MAX_DETAILS_DEPTH: usize = 64;
 
-/// Whether the file's own text has a task box whose state character is at byte `off` of line
-/// `line_no`: not in the front matter, and its `[` is the first thing a bullet item holds, as
-/// pulldown-cmark reads the bytes with the preview's parser options. The one exception is the body
+/// How `src` reads the task box whose state character is at byte `off` of line `line_no`: `None`
+/// when it has none there, else how many `<details>` bodies were read again to find it (0: a box
+/// of the text itself). A box is not in the front matter, its `[` is the first thing a bullet item
+/// holds, as pulldown-cmark reads the bytes with the preview's parser options, and the only blocks
+/// around it are quotes, lists, items and paragraphs. The one exception is the body
 /// of a `<details>` written without blank lines, which is raw HTML in the file and which the
 /// preview reads as Markdown: what follows the opening tags is read again by the same rule. The
 /// guarantee is that a write changes only the state character of the box selected on screen;
 /// whether an HTML reading of the file would take that byte for an attribute value or hidden
 /// content is not judged.
 /// Works from the event stream alone (no tree, no recursion), so nesting depth costs no stack.
-pub(super) fn source_has_task_box(
+pub(super) fn task_box_reading(
     src: &str,
     front_matter: bool,
     (line_no, off, _): (usize, usize, char),
-) -> bool {
+) -> Option<usize> {
     if line_no < front_matter_lines(src, front_matter) {
-        return false;
+        return None;
     }
     let line_start: usize = src.split('\n').take(line_no).map(|l| l.len() + 1).sum();
-    let Some(mut at) = (line_start + off).checked_sub(1) else {
-        return false;
-    };
+    let mut at = (line_start + off).checked_sub(1)?;
     let mut text = std::borrow::Cow::Borrowed(src);
     // The file itself, then one more reading per `<details>` level.
-    for _ in 0..=MAX_DETAILS_DEPTH {
+    for depth in 0..=MAX_DETAILS_DEPTH {
         let block = match read_at(&text, at) {
-            ReadAt::TaskBox => return true,
-            ReadAt::Other => return false,
+            ReadAt::TaskBox => return Some(depth),
+            ReadAt::Other => return None,
             ReadAt::Html(block) => block,
         };
-        let Some((body, inside)) = block.after_details_tags(at) else {
-            return false;
-        };
-        let Some(rest) = block.text.get(body..) else {
-            return false;
-        };
+        let (body, inside) = block.after_details_tags(at)?;
+        let rest = block.text.get(body..)?;
         text = std::borrow::Cow::Owned(rest.to_string());
         at = inside;
     }
-    false
+    None
 }
 
 /// What one parse of a text says about the `[` at a byte of it.
@@ -281,12 +283,21 @@ fn read_at(text: &str, at: usize) -> ReadAt {
         match event {
             Event::Start(Tag::Item) => item |= bracket_opens_item(text, range.start, at),
             Event::Start(Tag::HtmlBlock) if covers => html = Some(HtmlText::default()),
-            Event::Start(Tag::CodeBlock(_) | Tag::MetadataBlock(_))
-            | Event::Code(_)
-            | Event::Html(_)
-            | Event::InlineHtml(_)
-                if covers =>
-            {
+            // What may be around a box: these blocks (and items) and inline spans. Any other
+            // block that holds the byte (a table, a heading, code, metadata, ...) refuses.
+            Event::Start(
+                Tag::BlockQuote(_)
+                | Tag::List(_)
+                | Tag::Paragraph
+                | Tag::Emphasis
+                | Tag::Strong
+                | Tag::Strikethrough
+                | Tag::Superscript
+                | Tag::Subscript
+                | Tag::Link { .. }
+                | Tag::Image { .. },
+            ) => {}
+            Event::Start(_) | Event::Code(_) | Event::Html(_) | Event::InlineHtml(_) if covers => {
                 return ReadAt::Other;
             }
             _ => {}
@@ -330,7 +341,8 @@ fn tabs_to_indented_code(text: &str, from: usize, to: usize) -> bool {
             |c, ch| if ch == '\t' { c / 4 * 4 + 4 } else { c + 1 },
         )
     };
-    let marker_end = column(0, &head[head.rfind('\n').map_or(0, |i| i + 1)..]);
+    // A lone CR ends a line too.
+    let marker_end = column(0, &head[head.rfind(['\n', '\r']).map_or(0, |i| i + 1)..]);
     gap.contains('\t') && column(marker_end, gap) - marker_end >= 5
 }
 

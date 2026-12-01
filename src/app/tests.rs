@@ -24843,7 +24843,7 @@ fn md_task_source_check_reads_details_openings_only() {
         let bracket = src.rfind("[ ]").unwrap();
         let line = src[..bracket].matches('\n').count();
         let off = bracket - src[..bracket].rfind('\n').map_or(0, |i| i + 1) + 1;
-        super::md_tasks::source_has_task_box(src, true, (line, off, ' '))
+        super::md_tasks::task_box_reading(src, true, (line, off, ' ')).is_some()
     };
     let item = "- [ ] a\n";
     let nested = |levels: usize| format!("{}{item}", "<details>\ntext\n".repeat(levels));
@@ -24882,7 +24882,7 @@ fn md_task_source_check_refuses_indented_code_in_an_item() {
         let bracket = src.rfind("[ ]").unwrap();
         let line = src[..bracket].matches('\n').count();
         let off = bracket - src[..bracket].rfind('\n').map_or(0, |i| i + 1) + 1;
-        super::md_tasks::source_has_task_box(src, true, (line, off, ' '))
+        super::md_tasks::task_box_reading(src, true, (line, off, ' ')).is_some()
     };
     for lf in [
         "-     [ ] x\n",
@@ -24918,7 +24918,7 @@ fn md_task_toggle_writes_details_boxes_after_html_looking_text() {
         let bracket = src.rfind("[ ]").unwrap();
         let line = src[..bracket].matches('\n').count();
         let off = bracket - src[..bracket].rfind('\n').map_or(0, |i| i + 1) + 1;
-        super::md_tasks::source_has_task_box(src, true, (line, off, ' '))
+        super::md_tasks::task_box_reading(src, true, (line, off, ' ')).is_some()
     };
     let mut texts: Vec<String> = [
         "<!-- c -->",
@@ -25088,7 +25088,7 @@ fn md_task_source_check_stays_linear() {
         let line = src[..bracket].matches('\n').count();
         let off = bracket - src[..bracket].rfind('\n').map_or(0, |i| i + 1) + 1;
         let started = std::time::Instant::now();
-        let found = super::md_tasks::source_has_task_box(&src, true, (line, off, ' '));
+        let found = super::md_tasks::task_box_reading(&src, true, (line, off, ' ')).is_some();
         let took = started.elapsed();
         eprintln!("{:?}: {took:?}", &src[..30]);
         assert!(found, "{:?}", &src[..30]);
@@ -25117,4 +25117,96 @@ fn md_task_toggle_survives_deep_nesting_past_the_cap() {
         "> ".repeat(30000)
     );
     check_task_toggles(&root, &template, true, &[Some(0)]);
+}
+
+/// The pre-passes can end a `<details>` on screen that the file does not end, so that what is
+/// inside a comment of the file is drawn as a box of its own: the two readings differ and nothing
+/// is written.
+#[test]
+fn md_task_toggle_refuses_a_box_the_screen_and_the_file_read_differently() {
+    let (_dir, root) = task_tmp("konoma_task_two_readings");
+    let mut checked = 0usize;
+    let lf = "<details open>\n<summary>s</summary>\ntext\n    </details>\n<br>\ntext <!--\n--<sup></sup>>\n- [ ] hidden\n-->\n";
+    for template in [lf.to_string(), lf.replace('\n', "\r\n")] {
+        checked += check_task_toggles(&root, &template, true, &[None]);
+    }
+    assert_eq!(checked, 2);
+}
+
+/// A box both readings take alike is written, with the file's `<details>` readings and without.
+#[test]
+fn md_task_toggle_writes_boxes_the_screen_and_the_file_read_alike() {
+    let (_dir, root) = task_tmp("konoma_task_one_reading");
+    let mut checked = 0usize;
+    for lf in [
+        "- [{ }] a\n",
+        "> - [{ }] a\n",
+        "> [!NOTE]\n> - [{ }] a\n",
+        "<details open>\n- [{ }] a\n</details>\n",
+        "<details open>\n\n- [{ }] a\n\n</details>\n",
+        "<details open>\n<summary>o</summary>\n\n<details open>\n<summary>i</summary>\n\n- [{ }] a\n\n</details>\n\n</details>\n",
+        "- [{ }] **a** [l](u) ~~s~~ ^x^\n",
+    ] {
+        for template in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            checked += check_task_toggles(&root, &template, true, &[Some(0)]);
+        }
+    }
+    assert_eq!(checked, 7 * 2);
+}
+
+/// The display cap hides the table delimiter row or setext underline that follows the box's line.
+/// A custom state there is a table header cell or a heading in the whole file, so nothing is
+/// written. A standard `[ ]` / `[x]` first in an item is still the item's marker in the whole file,
+/// so its state character, and no other byte, is written.
+#[test]
+fn md_task_toggle_under_the_display_cap_writes_only_standard_markers() {
+    let (_dir, root) = task_tmp("konoma_task_cap_block");
+    let head = format!("{}\n", "pad\n".repeat(4998));
+    let run = |tails: &[&str], expected: &[Option<usize>]| {
+        let mut checked = 0usize;
+        for tail in tails {
+            let lf = format!("{head}{tail}");
+            for template in [lf.clone(), lf.replace('\n', "\r\n")] {
+                checked += check_task_toggles(&root, &template, true, expected);
+            }
+        }
+        checked
+    };
+    let refused = run(
+        &[
+            "- [{/}] first | second\n  --- | ---\n  one | two\n",
+            "- [{/}] title\n  ===\n",
+            "- [{/}] title\n  ---\n",
+        ],
+        &[None],
+    );
+    assert_eq!(refused, 3 * 2);
+    let written = run(
+        &[
+            "- [{ }] first | second\n  --- | ---\n  one | two\n",
+            "- [{x}] first | second\n  --- | ---\n  one | two\n",
+            "- [{ }] title\n  ---\n",
+            "- [{x}] title\n  ===\n",
+        ],
+        &[Some(0)],
+    );
+    assert_eq!(written, 4 * 2);
+}
+
+/// A lone CR ends a line, so the columns after a bullet are counted from it.
+#[test]
+fn md_task_toggle_counts_columns_from_a_lone_cr() {
+    let (_dir, root) = task_tmp("konoma_task_lone_cr");
+    let mut checked = 0usize;
+    for template in ["parent\r-\t [{ }] test\n", "parent\r-\t [{ }] test\r\n"] {
+        checked += check_task_toggles(&root, template, true, &[Some(0)]);
+    }
+    assert_eq!(checked, 2);
+    // Five columns from the CR are still indented code.
+    let src = "parent\r-\t\t[ ] test\n";
+    let off = src.find("[ ]").unwrap() + 1;
+    assert_eq!(
+        super::md_tasks::task_box_reading(src, true, (0, off, ' ')),
+        None
+    );
 }
