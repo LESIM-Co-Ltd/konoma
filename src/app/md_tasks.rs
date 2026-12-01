@@ -35,8 +35,8 @@ impl App {
     ///      to be byte-identical up to and including the state char, which both proves the byte offset
     ///      transfers verbatim and catches an external edit since the render, and to hold a checkbox
     ///      there (`is_checkbox_state`) — steps 1 to 3 are `DrawnText::write_target`;
-    ///   4. require the file's own bytes, all of them, to have a task box there as pulldown-cmark
-    ///      reads them (`task_box_reading`). Nothing the renderer does to the text before parsing
+    ///   4. require the file's own bytes, all of them after the front matter, to have a task box
+    ///      there as pulldown-cmark reads them (`task_box_reading`). Nothing the renderer does to the text before parsing
     ///      it is applied here, and neither is the display cap;
     ///   5. require the text on screen (`pre_src`) to take its box by the same reading: directly,
     ///      or through as many `<details>` bodies as the file does.
@@ -219,8 +219,9 @@ const MAX_DETAILS_DEPTH: usize = 64;
 
 /// How `src` reads the task box whose state character is at byte `off` of line `line_no`: `None`
 /// when it has none there, else how many `<details>` bodies were read again to find it (0: a box
-/// of the text itself). A box is not in the front matter, its `[` is the first thing a bullet item
-/// holds, as pulldown-cmark reads the bytes with the preview's parser options, and the only blocks
+/// of the text itself). A box is not in the front matter, and only the lines after the front matter
+/// are parsed. Its `[` is the first thing a bullet item
+/// holds, as pulldown-cmark reads those bytes with the preview's parser options, and the only blocks
 /// around it are quotes, lists, items and paragraphs. The one exception is the body
 /// of a `<details>` written without blank lines, which is raw HTML in the file and which the
 /// preview reads as Markdown: that body, as far as the renderer's block model says it reaches
@@ -234,9 +235,16 @@ pub(super) fn task_box_reading(
     front_matter: bool,
     (line_no, off, _): (usize, usize, char),
 ) -> Option<usize> {
-    if line_no < front_matter_lines(src, front_matter) {
-        return None;
-    }
+    // The screen parses the text without its front matter, so the same text is read here: what
+    // the front matter holds (an open comment, a fence, ...) must not change how the body reads.
+    let skip = front_matter_lines(src, front_matter);
+    let line_no = line_no.checked_sub(skip)?;
+    let src = src.get(
+        src.split('\n')
+            .take(skip)
+            .map(|l| l.len() + 1)
+            .sum::<usize>()..,
+    )?;
     let line_start: usize = src.split('\n').take(line_no).map(|l| l.len() + 1).sum();
     let mut at = (line_start + off).checked_sub(1)?;
     let mut text = std::borrow::Cow::Borrowed(src);

@@ -25134,6 +25134,73 @@ fn md_task_toggle_refuses_front_matter_the_parser_reads_as_body() {
     check_task_toggles(&root, &template, false, &[Some(0)]);
 }
 
+/// The preview parses the body without its front matter, so nothing the front matter holds changes
+/// how a box below it is read: the box is written, and a box inside the front matter never is.
+#[test]
+fn md_task_toggle_reads_the_body_apart_from_its_front_matter() {
+    let (_dir, root) = task_tmp("konoma_task_fm_apart");
+    let mut checked = 0usize;
+    let inners = [
+        "description: |\n  <div>Example</div>",
+        "note: |\n  <!--",
+        "<!--",
+        "```",
+        "~~~",
+        "<pre>",
+        "<details>",
+        "a | b\n--- | ---",
+        "title\n===",
+        "title",
+        "k: a\rb\n<!--",
+    ];
+    for inner in inners {
+        // With a blank line after the opening `---` the parser reads no metadata block there.
+        for open in ["---\n", "---\n\n"] {
+            let lf = format!("{open}{inner}\n---\n- [{{ }}] task\n");
+            for template in [lf.clone(), lf.replace('\n', "\r\n")] {
+                checked += check_task_toggles(&root, &template, true, &[Some(0)]);
+            }
+            // A box among those lines is not drawn and keeps its bytes.
+            let lf = format!("{open}- [{{ }}] key\n{inner}\n---\n- [{{ }}] task\n");
+            for template in [lf.clone(), lf.replace('\n', "\r\n")] {
+                checked += check_task_toggles(&root, &template, true, &[Some(1)]);
+                let (src, marks) = parse_task_template(&template);
+                let line = src[..marks[0]].matches('\n').count();
+                let off = marks[0] - src[..marks[0]].rfind('\n').unwrap() - 1;
+                assert_eq!(
+                    super::md_tasks::task_box_reading(&src, true, (line, off, ' ')),
+                    None,
+                    "{src:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(checked, inners.len() * 2 * 2 * 2);
+}
+
+/// With front matter off, the same lines are body: both boxes are written, and a comment left open
+/// there still hides what follows it.
+#[test]
+fn md_task_toggle_with_front_matter_off_reads_the_whole_file() {
+    let (_dir, root) = task_tmp("konoma_task_fm_off");
+    let lf = "---\n\n- [{ }] key\n\n---\n- [{ }] task\n";
+    for template in [lf.to_string(), lf.replace('\n', "\r\n")] {
+        check_task_toggles(&root, &template, false, &[Some(0), Some(1)]);
+    }
+    let src = "---\n\n<!--\n---\n- [ ] task\n";
+    for src in [src.to_string(), src.replace('\n', "\r\n")] {
+        let off = 3;
+        assert_eq!(
+            super::md_tasks::task_box_reading(&src, false, (4, off, ' ')),
+            None
+        );
+        assert_eq!(
+            super::md_tasks::task_box_reading(&src, true, (4, off, ' ')),
+            Some(0)
+        );
+    }
+}
+
 /// Nesting far past the display cap costs the check no stack.
 #[test]
 fn md_task_toggle_survives_deep_nesting_past_the_cap() {
