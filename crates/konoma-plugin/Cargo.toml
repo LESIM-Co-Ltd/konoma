@@ -1,6 +1,6 @@
 [package]
 name = "konoma-plugin"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -66,7 +66,7 @@ toml = { workspace = true, optional = true }
 konoma-base = { path = "../konoma-base", version = "0.1.0", optional = true }
 # The canvas pictures (`pictures` feature): the picture cache key, the SVG drawing seam and the
 # decoders. `konoma-widgets` must never depend on this crate (a cycle).
-konoma-widgets = { path = "../konoma-widgets", version = "0.1.0", optional = true }
+konoma-widgets = { path = "../konoma-widgets", version = "0.1.1", optional = true }
 konoma-svg = { path = "../konoma-svg", version = "0.1.0", optional = true }
 image = { workspace = true, optional = true }
 # The download of a remote document image (`pictures` feature).
